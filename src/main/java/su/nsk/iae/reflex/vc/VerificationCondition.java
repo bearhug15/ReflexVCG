@@ -31,6 +31,10 @@ public final class VerificationCondition {
         LOOP_VARIANT_BOUND,
         /** A loop's measure drops with every iteration. */
         LOOP_VARIANT_DECREASE,
+        /** Leaving a loop leaves no {@code within} of its invariant pending. */
+        LOOP_EXIT,
+        /** A process leaving a state, or stopping, leaves no {@code within} of its invariants pending. */
+        SCALE_EXIT,
         /** The extra invariants hold at the start, or are kept by a cycle. */
         EXTRA_INVARIANT
     }

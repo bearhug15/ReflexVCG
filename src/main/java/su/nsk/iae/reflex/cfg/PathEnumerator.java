@@ -12,7 +12,10 @@ import su.nsk.iae.reflex.vc.VcStatement;
 import su.nsk.iae.reflex.vc.VerificationCondition;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
@@ -28,7 +31,9 @@ import java.util.function.Consumer;
  *
  * <p>A path may produce more than one condition. An annotation contributes an obligation
  * discharging it, and a loop contributes the conditions that its invariant holds on entry
- * and survives an iteration.
+ * and survives an iteration. Where a path leaves the scale of an invariant holding a
+ * {@code within} - a loop, a process's state, a running process - it contributes the
+ * condition that nothing of it is left pending there.
  */
 public final class PathEnumerator {
 
@@ -42,6 +47,9 @@ public final class PathEnumerator {
     private final StaticAnalysis analysis;
     private final AnnTranslator annotations;
     private final List<VcStatement> preamble;
+    private final List<ScaleInvariant> scaleInvariants;
+    /** Whether an invariant owes anything at an exit, which does not depend on the exit. */
+    private final Map<Annotation, Boolean> owesAtExit = new HashMap<>();
     private int emitted;
     private int pruned;
     private AnnTranslator fallbackTranslator;
@@ -59,7 +67,26 @@ public final class PathEnumerator {
      * @param annotations translates the annotations met along a path; null ignores them
      */
     public PathEnumerator(Cfg cfg, StaticAnalysis analysis, AnnTranslator annotations) {
-        this(cfg, analysis, annotations, List.of());
+        this(cfg, analysis, annotations, List.of(), List.of());
+    }
+
+    /**
+     * @param scaleInvariants the invariants written on processes and their states, whose
+     *                        {@code within}s are owed where a path leaves their scale
+     */
+    public PathEnumerator(Cfg cfg, StaticAnalysis analysis, AnnTranslator annotations,
+                          List<ScaleInvariant> scaleInvariants) {
+        this(cfg, analysis, annotations, List.of(), scaleInvariants);
+    }
+
+    /**
+     * An invariant on a process or one of its states: what a path leaving that scale has
+     * to check.
+     *
+     * @param pstate the state for a state invariant, null for a process invariant
+     */
+    public record ScaleInvariant(Annotation annotation, AnnTranslator.Scale scale,
+                                 String process, String pstate) {
     }
 
     /**
@@ -68,11 +95,12 @@ public final class PathEnumerator {
      *                 the body knows what the iteration knew
      */
     private PathEnumerator(Cfg cfg, StaticAnalysis analysis, AnnTranslator annotations,
-                           List<VcStatement> preamble) {
+                           List<VcStatement> preamble, List<ScaleInvariant> scaleInvariants) {
         this.cfg = cfg;
         this.analysis = analysis;
         this.annotations = annotations;
         this.preamble = List.copyOf(preamble);
+        this.scaleInvariants = List.copyOf(scaleInvariants);
     }
 
     /** How many times a subtree was abandoned because the path became impossible. */
@@ -138,6 +166,12 @@ public final class PathEnumerator {
         private int stateIndex;
         private int checks;
         private String current = "st0";
+        /**
+         * The state each process is known to be in at {@link #current}: from the branch the
+         * path took over its states, and from the moves made since. A process another one
+         * moved before its own turn, or a loop may have moved, is not known.
+         */
+        private final Map<String, String> known = new LinkedHashMap<>();
 
         String next() {
             String name = "st" + (++stateIndex);
@@ -266,6 +300,7 @@ public final class PathEnumerator {
         if (node instanceof CfgNode.InState inState) {
             builder.main.add(new VcStatement.ProcessInState(
                     builder.current, inState.getProcess(), inState.getState()));
+            builder.known.put(inState.getProcess(), inState.getState());
         } else if (node instanceof CfgNode.Guard guard) {
             builder.main.add(new VcStatement.Condition(
                     builder.current, builder.resolve(guard.getCondition())));
@@ -285,6 +320,8 @@ public final class PathEnumerator {
                     target, builder.current, input.getVariable(), input.getType()));
             builder.current = target;
         } else if (node instanceof CfgNode.SetState setState) {
+            scaleExits(builder, setState);
+            builder.known.put(setState.getProcess(), setState.getState());
             String target = builder.next();
             builder.main.add(new VcStatement.SetProcessState(
                     target, builder.current, setState.getProcess(), setState.getState()));
@@ -381,6 +418,100 @@ public final class PathEnumerator {
         if (cut.getCondition() != null) {
             builder.main.add(new VcStatement.Condition(builder.current, negated(cut.getCondition())));
         }
+        // A process the body may move is no longer known to be where it was.
+        builder.known.keySet().retainAll(cut.getFrame().processes());
+        loopExit(builder, cut, preLoop, after);
+    }
+
+    /**
+     * Leaving a loop: the run of its invariant ends here, so a {@code within} in it must not
+     * be left pending. Stated where the path continues, knowing what the path past the loop
+     * knows - the invariant, the frame, and that the condition has become false.
+     */
+    private void loopExit(Builder builder, CfgNode.LoopCut cut,
+                          su.nsk.iae.reflex.term.Term preLoop, su.nsk.iae.reflex.term.Term after) {
+        if (annotations == null || cut.getInvariant() == null) {
+            return;
+        }
+        su.nsk.iae.reflex.term.Term owed = annotations.translateExit(
+                cut.getInvariant(), after, AnnTranslator.Scale.FOR, null, null, preLoop);
+        if (owed == null) {
+            return;
+        }
+        VerificationCondition exit = builder.main.copy();
+        exit.setKind(VerificationCondition.Kind.LOOP_EXIT);
+        exit.setConclusion(owed);
+        exit.setFinalState(builder.current);
+        exit.setNote("nothing of the loop invariant pending when the loop ends, "
+                + describe(cut) + ": " + cut.getInvariant().getText());
+        builder.derived.add(exit);
+    }
+
+    /**
+     * A process moved to another state: the scale of every invariant on the state it leaves
+     * ends here, and so does the scale of its process invariants if it stops or fails. Each
+     * invariant with a {@code within} gets the condition that none of it is left pending,
+     * stated in the state just before the move.
+     *
+     * <p>Where the path says which state the process is in, an invariant of another state
+     * is not left and gets nothing. Where it does not - another process moving this one
+     * before its turn, or a loop that may have moved it - the obligation carries the scope as
+     * its condition, and holds trivially if the process was elsewhere.
+     */
+    private void scaleExits(Builder builder, CfgNode.SetState move) {
+        if (annotations == null || scaleInvariants.isEmpty()) {
+            return;
+        }
+        String process = move.getProcess();
+        String target = move.getState();
+        String from = builder.known.get(process);
+        for (ScaleInvariant invariant : scaleInvariants) {
+            if (!invariant.process().equals(process) || !leaves(invariant, from, target)
+                    || !owesAtExit(invariant)) {
+                continue;
+            }
+            su.nsk.iae.reflex.term.Term at = new su.nsk.iae.reflex.term.Term.Var(builder.current);
+            su.nsk.iae.reflex.term.Term owed = annotations.translateExit(invariant.annotation(),
+                    at, invariant.scale(), invariant.process(), invariant.pstate(), null);
+
+            VerificationCondition exit = builder.main.copy();
+            exit.setKind(VerificationCondition.Kind.SCALE_EXIT);
+            exit.setConclusion(owed);
+            exit.setFinalState(builder.current);
+            exit.setNote("nothing pending when " + process + " moves to " + target
+                    + (invariant.pstate() != null ? ", leaving " + invariant.pstate() : "")
+                    + ", invariant at line " + invariant.annotation().getLine() + ": "
+                    + invariant.annotation().getText());
+            builder.derived.add(exit);
+        }
+    }
+
+    /**
+     * Whether a move may end an invariant's scale: a state invariant's when the process
+     * goes to another state, a process invariant's when it stops or fails. A move from a
+     * state the path knows to be outside the scale ends nothing.
+     *
+     * @param from where the process is known to be, or null when the path does not say
+     */
+    private static boolean leaves(ScaleInvariant invariant, String from, String target) {
+        if (invariant.scale() == AnnTranslator.Scale.PSTATE) {
+            return !invariant.pstate().equals(target)
+                    && (from == null || from.equals(invariant.pstate()));
+        }
+        if (invariant.scale() == AnnTranslator.Scale.PROCESS) {
+            return isInactive(target) && (from == null || !isInactive(from));
+        }
+        return false;
+    }
+
+    private static boolean isInactive(String pstate) {
+        return pstate.equals("stop") || pstate.equals("error");
+    }
+
+    private boolean owesAtExit(ScaleInvariant invariant) {
+        return owesAtExit.computeIfAbsent(invariant.annotation(), a -> annotations.translateExit(a,
+                new su.nsk.iae.reflex.term.Term.Var("e"), invariant.scale(), invariant.process(),
+                invariant.pstate(), null) != null);
     }
 
     /**
@@ -451,7 +582,7 @@ public final class PathEnumerator {
 
         Cfg bodyGraph = new Cfg(cut.getBodyEntry(), null, cfg.getProgram());
         // No pruning inside the body: the analysis reasons about whole cycles.
-        new PathEnumerator(bodyGraph, null, annotations, loopHypotheses(cut, name))
+        new PathEnumerator(bodyGraph, null, annotations, loopHypotheses(cut, name), scaleInvariants)
                 .forEach(bodyPath -> {
             if (bodyPath.getKind() != VerificationCondition.Kind.MAIN) {
                 // An annotation or a nested loop inside the body keeps its own obligation,

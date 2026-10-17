@@ -25,6 +25,9 @@ import su.nsk.iae.reflex.ir.IrState;
 import su.nsk.iae.reflex.ir.TimeRef;
 import su.nsk.iae.reflex.preprocess.Preprocessor;
 import su.nsk.iae.reflex.preprocess.WriteTargetCheck;
+import su.nsk.iae.reflex.smt.SmtDischarger;
+import su.nsk.iae.reflex.smt.SmtProgram;
+import su.nsk.iae.reflex.smt.SmtSolver;
 import su.nsk.iae.reflex.vc.ExtraInvariantGenerator;
 import su.nsk.iae.reflex.vc.InitialCondition;
 import su.nsk.iae.reflex.term.Term;
@@ -59,6 +62,13 @@ public final class ReflexVcg {
     private AttributePreparation attributePreparation;
     private boolean staticAnalysis = true;
     private List<WriteTargetCheck.Finding> writeTargetWarnings = List.of();
+    private SmtSolver smtSolver;
+    private long smtTimeoutMillis = 10_000;
+    private int smtThreads = Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
+    private boolean keepProved;
+    private long smtConditionBudgetMillis;
+    private AnnTranslator.TemporalStyle temporalStyle = AnnTranslator.TemporalStyle.QUANTIFIED;
+    private List<SmtDischarger.Outcome> smtOutcomes = List.of();
 
     private ReflexVcg(IrProgram program, AnnotationBinder annotations) {
         this.program = program;
@@ -143,32 +153,150 @@ public final class ReflexVcg {
                 : new ExtraInvariantGenerator(program, graph, annotations, extraInvariantSelection);
         // The annotation invariants are registered with the rest, so everything a condition
         // may rely on can be found in one place by its tags.
-        List<String> globals = globalInvariants(annotationTranslator(), extras);
-        List<VcWriter.RenderedLoopInvariant> loops = loopInvariants(graph, annotationTranslator(), extras);
+        List<Term> globalTerms = globalInvariants(annotationTranslator(), extras);
+        TermRenderer renderer = new TermRenderer();
+        List<String> globals = globalTerms.stream().map(renderer::render).toList();
+        List<SmtProgram.LoopInvariant> loopTerms = new ArrayList<>();
+        List<VcWriter.RenderedLoopInvariant> loops =
+                loopInvariants(graph, annotationTranslator(), extras, loopTerms);
         extras.analyse();
         extraInvariantDiagnostics = extras.getDiagnostics();
-
+        SmtDischarger discharger = smtSolver == null ? null
+                : new SmtDischarger(smtProgram(globalTerms, loopTerms, extras), smtSolver,
+                        smtTimeoutMillis, smtThreads, destination.resolve("smt"));
+        if (discharger != null) {
+            discharger.setConditionBudgetMillis(smtConditionBudgetMillis);
+            discharger.setKeepProvedQueries(keepProved);
+        }
         VcWriter writer = new VcWriter(destination, program.getName());
+        // Every condition is written, and with a solver also tried: one it proves is taken
+        // back out once all have been tried, so the numbering is the same either way.
+        java.util.function.Consumer<VerificationCondition> issue = condition -> {
+            String name = writer.write(condition);
+            if (name != null && discharger != null) {
+                discharger.submit(name, condition);
+            }
+        };
+
         writer.writeSupportingTheories(program, extras.extraDefinitions(), globals, loops, extras.theory());
         // The base case first: the inductive step below assumes the invariant holds,
         // so something has to establish that it holds to begin with.
         VerificationCondition base = InitialCondition.build(program);
         VerificationCondition initial = extras.process(base);
         if (initial != null) {
-            writer.write(initial);
+            issue.accept(initial);
         }
-        extras.obligations(base).forEach(writer::write);
+        extras.obligations(base).forEach(issue);
 
         AnnTranslator translator = annotationTranslator();
         StaticAnalysis analysis = staticAnalysis ? new StaticAnalysis(program) : null;
-        new PathEnumerator(graph, analysis, translator).forEach(condition -> {
+        new PathEnumerator(graph, analysis, translator, scaleInvariants()).forEach(condition -> {
             VerificationCondition processed = extras.process(condition);
             if (processed != null) {
-                writer.write(processed);
+                issue.accept(processed);
             }
-            extras.obligations(condition).forEach(writer::write);
+            extras.obligations(condition).forEach(issue);
         });
+        if (discharger != null) {
+            discharge(discharger, destination);
+        }
         return writer.getWritten();
+    }
+
+    /**
+     * Tries every condition with the solver. One it proves is not issued for Isabelle - its
+     * theory file is removed, unless proved conditions are to be kept - and the report says
+     * what became of each.
+     */
+    private void discharge(SmtDischarger discharger, Path destination) {
+        smtOutcomes = discharger.run();
+        for (SmtDischarger.Outcome outcome : smtOutcomes) {
+            if (outcome.status() != SmtDischarger.Status.PROVED) {
+                continue;
+            }
+            Path theory = destination.resolve(outcome.name() + ".thy");
+            try {
+                if (!keepProved) {
+                    Files.deleteIfExists(theory);
+                } else if (Files.exists(theory)) {
+                    // Written all the same, saying who proved it, ahead of the lemma.
+                    String text = Files.readString(theory, StandardCharsets.UTF_8);
+                    int at = text.indexOf("\nlemma");
+                    int comment = text.indexOf("\n(* ");
+                    int before = comment >= 0 && comment < at ? comment : at;
+                    if (before >= 0) {
+                        text = text.substring(0, before + 1) + discharger.provedComment(outcome)
+                                + text.substring(before + 1);
+                        Files.writeString(theory, text, StandardCharsets.UTF_8);
+                    }
+                }
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        }
+        try {
+            Files.writeString(destination.resolve("SmtReport.txt"), SmtDischarger.report(
+                    smtOutcomes, discharger.getSolver(), discharger.getTimeoutMillis(),
+                    discharger.getConditionBudgetMillis()), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    /** The program's theories in SMT-LIB, from the same terms the Isabelle ones are printed from. */
+    private SmtProgram smtProgram(List<Term> globals, List<SmtProgram.LoopInvariant> loops,
+                                  ExtraInvariantGenerator extras) {
+        List<SmtProgram.ExtraInvariant> high = extras.invariantsInInv().stream()
+                .map(e -> new SmtProgram.ExtraInvariant(e.name(), e.formula())).toList();
+        List<SmtProgram.ExtraInvariant> selected = extras.selectedInvariants().stream()
+                .map(e -> new SmtProgram.ExtraInvariant(e.name(), e.formula())).toList();
+        return new SmtProgram(program, clockTicks(), globals, loops, high, selected,
+                ExtraInvariantGenerator.COMBINED, temporalStyle == AnnTranslator.TemporalStyle.EXPLICIT);
+    }
+
+    /**
+     * Tries every condition with this SMT solver before issuing it, and issues only those it
+     * does not prove. Null, the default, issues every condition untried.
+     */
+    public void setSmtSolver(SmtSolver solver) {
+        this.smtSolver = solver;
+    }
+
+    /** How long the solver may spend on one stage of one condition. */
+    public void setSmtTimeoutMillis(long millis) {
+        this.smtTimeoutMillis = millis;
+    }
+
+    /**
+     * The most the solver may spend on one condition, all its parts and stages together;
+     * 0, the default, for no limit beyond the time per call.
+     */
+    public void setSmtConditionBudgetMillis(long millis) {
+        this.smtConditionBudgetMillis = millis;
+    }
+
+    /**
+     * Whether annotations are written with their temporal operators expanded into
+     * quantifiers over states, the default, or applied as the operators ReflexTemporal.thy
+     * defines.
+     */
+    public void setTemporalStyle(AnnTranslator.TemporalStyle style) {
+        this.temporalStyle = style;
+    }
+
+    /** How many conditions the solver works on at once. */
+    public void setSmtThreads(int threads) {
+        this.smtThreads = threads;
+    }
+
+    /** Whether a condition the solver proved is still issued for Isabelle. */
+    public void setKeepProved(boolean keep) {
+        this.keepProved = keep;
+    }
+
+    /** What the solver made of each condition in the last generation; empty without one. */
+    public List<SmtDischarger.Outcome> getSmtOutcomes() {
+        return smtOutcomes;
     }
 
     /**
@@ -199,7 +327,7 @@ public final class ReflexVcg {
      * usable wherever it is in scope.
      */
     private AnnTranslator annotationTranslator() {
-        AnnTranslator translator = new AnnTranslator(clockTicks());
+        AnnTranslator translator = new AnnTranslator(clockTicks(), temporalStyle);
         forEachAnnotation((owner, annotation) -> translator.register(annotation));
         return translator;
     }
@@ -212,10 +340,9 @@ public final class ReflexVcg {
      * every state, a process invariant only while that process runs, and a state invariant
      * only while it is in that state.
      */
-    private List<String> globalInvariants(AnnTranslator translator, ExtraInvariantGenerator extras) {
-        TermRenderer renderer = new TermRenderer();
+    private List<Term> globalInvariants(AnnTranslator translator, ExtraInvariantGenerator extras) {
         Term state = new Term.Var("s");
-        List<String> invariants = new ArrayList<>();
+        List<Term> invariants = new ArrayList<>();
 
         forEachAnnotation((owner, annotation) -> {
             if (annotation.getKind() != Annotation.Kind.INVARIANT) {
@@ -228,7 +355,25 @@ public final class ReflexVcg {
             Term formula = translator.translateInvariant(
                     annotation, state, owner.scale(), owner.process(), owner.state());
             extras.registerAnnotationInvariant(annotation, formula, owner.process(), owner.state());
-            invariants.add(renderer.render(formula));
+            invariants.add(formula);
+        });
+        return invariants;
+    }
+
+    /**
+     * The invariants written on processes and their states. Their scales can end - a
+     * process leaves a state, or stops - and a {@code within} in one is owed where that
+     * happens, so the enumerator is told about them.
+     */
+    private List<PathEnumerator.ScaleInvariant> scaleInvariants() {
+        List<PathEnumerator.ScaleInvariant> invariants = new ArrayList<>();
+        forEachAnnotation((owner, annotation) -> {
+            if (annotation.getKind() == Annotation.Kind.INVARIANT
+                    && (owner.scale() == AnnTranslator.Scale.PROCESS
+                    || owner.scale() == AnnTranslator.Scale.PSTATE)) {
+                invariants.add(new PathEnumerator.ScaleInvariant(
+                        annotation, owner.scale(), owner.process(), owner.state()));
+            }
         });
         return invariants;
     }
@@ -242,7 +387,8 @@ public final class ReflexVcg {
      * formula, and the writer leaves it uninterpreted.
      */
     private List<VcWriter.RenderedLoopInvariant> loopInvariants(Cfg graph, AnnTranslator translator,
-                                                               ExtraInvariantGenerator extras) {
+                                                               ExtraInvariantGenerator extras,
+                                                               List<SmtProgram.LoopInvariant> terms) {
         TermRenderer renderer = new TermRenderer();
         Term entry = new Term.Var("t0");
         Term state = new Term.Var("s");
@@ -250,11 +396,13 @@ public final class ReflexVcg {
 
         for (Cfg.LoopInvariant invariant : graph.getLoopInvariants()) {
             String formula = null;
+            Term translated = null;
             if (invariant.isDefined()) {
-                Term translated = translator.translateLoopInvariant(invariant.annotation(), entry, state);
+                translated = translator.translateLoopInvariant(invariant.annotation(), entry, state);
                 extras.registerLoopInvariant(invariant.name(), invariant.annotation(), translated);
                 formula = renderer.render(translated);
             }
+            terms.add(new SmtProgram.LoopInvariant(invariant.name(), translated));
             rendered.add(new VcWriter.RenderedLoopInvariant(
                     invariant.name(), invariant.line(), formula));
         }

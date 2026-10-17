@@ -63,7 +63,7 @@ done
 { echo "session $PREFIX = HOL +"
   echo "  options [document = false, quick_and_dirty]"
   echo "  theories"
-  echo "    ReflexBase ReflexLemmas ReflexPatterns"
+  echo "    ReflexBase ReflexLemmas ReflexPatterns ReflexTemporal"
   echo "    $THEORY LoopInvariants Requirements"
   [ -f "$DEST/ExtraInvariants.thy" ] && echo "    ExtraInvariants"
   for f in "$DEST"/${PREFIX}_*.thy; do echo "    $(basename "${f%.thy}")"; done

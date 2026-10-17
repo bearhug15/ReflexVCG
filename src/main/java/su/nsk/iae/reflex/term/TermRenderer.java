@@ -41,6 +41,10 @@ public final class TermRenderer {
             return "(\\<exists> " + String.join(" ", exists.variables()) + ". "
                     + render(exists.body()) + ")";
         }
+        if (term instanceof Term.Lambda lambda) {
+            return "(\\<lambda> " + String.join(" ", lambda.variables()) + ". "
+                    + render(lambda.body()) + ")";
+        }
         if (term instanceof Term.Choice choice) {
             return "(SOME " + choice.variable() + ". " + render(choice.body()) + ")";
         }

@@ -119,8 +119,11 @@ public final class VcWriter {
         copyResource("ReflexTheory/ReflexBase.thy", "ReflexBase.thy");
         copyResource("ReflexTheory/ReflexLemmas.thy", "ReflexLemmas.thy");
         copyResource("ReflexTheory/ReflexPatterns.thy", "ReflexPatterns.thy");
+        // The temporal operators as predicates, which annotations translated with
+        // -t explicit are written in.
+        copyResource("ReflexTheory/ReflexTemporal.thy", "ReflexTemporal.thy");
         write(baseTheoryName() + ".thy", renderer.renderTheory(
-                baseTheoryName(), List.of("ReflexPatterns"), programTheoryBody(program)));
+                baseTheoryName(), List.of("ReflexTemporal"), programTheoryBody(program)));
         // Both build on the program's theory: an invariant may ask how long a process has
         // been in its state, and ltime is defined there, against the program's clock.
         write(LOOP_THEORY + ".thy", renderer.renderTheory(
@@ -191,16 +194,19 @@ public final class VcWriter {
      * Writes one condition, numbered in the order they were generated. The name says what
      * the condition is for, so a failing proof points at the right thing: VC for a cycle,
      * ASSUME and ASSERT for the annotations that have to be discharged, LOOP for the two
-     * halves of a loop invariant.
+     * halves of a loop invariant, EXIT and LOOPEXIT for what a {@code within} owes where its
+     * scale ends.
      *
      * <p>A condition that has already been written is skipped. An obligation depends only
      * on the path up to where it is stated, so every path that continues past it would
      * otherwise repeat it word for word.
+     *
+     * @return the name the condition was written under, or null when it was a repeat
      */
-    public void write(VerificationCondition condition) {
+    public String write(VerificationCondition condition) {
         String lemma = renderer.renderLemma(condition);
         if (!seen.add(withCanonicalBoundNames(lemma))) {
-            return;
+            return null;
         }
         boolean extra = condition.getKind() == VerificationCondition.Kind.EXTRA_INVARIANT;
         String name = programName + "_" + prefixOf(condition.getKind()) + (extra ? extraWritten : written);
@@ -211,6 +217,7 @@ public final class VcWriter {
         } else {
             written++;
         }
+        return name;
     }
 
     /**
@@ -247,6 +254,10 @@ public final class VcWriter {
                 return "LOOPBOUND";
             case LOOP_VARIANT_DECREASE:
                 return "LOOPDECREASE";
+            case LOOP_EXIT:
+                return "LOOPEXIT";
+            case SCALE_EXIT:
+                return "EXIT";
             case EXTRA_INVARIANT:
                 return "EXTRA";
             default:

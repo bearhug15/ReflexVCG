@@ -100,7 +100,7 @@ cat > "$GEN/ROOT" <<EOF
 session CheckBase = HOL +
   options [document = false]
   theories
-    ReflexBase ReflexLemmas ReflexPatterns
+    ReflexBase ReflexLemmas ReflexPatterns ReflexTemporal
     $THEORY LoopInvariants Requirements $EXTRA
 EOF
 

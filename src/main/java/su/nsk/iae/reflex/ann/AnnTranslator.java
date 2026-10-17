@@ -50,7 +50,18 @@ public final class AnnTranslator {
         FOR
     }
 
+    /**
+     * How a temporal operator is written: out as the quantifiers over states it stands for,
+     * or as an application of the operator of ReflexTemporal.thy that names them. Both mean
+     * the same; the second gives a prover something to state lemmas about.
+     */
+    public enum TemporalStyle {
+        QUANTIFIED,
+        EXPLICIT
+    }
+
     private final Term clock;
+    private final TemporalStyle style;
 
     private Term state;
     private Term windowStart;
@@ -68,7 +79,20 @@ public final class AnnTranslator {
      * @param clock the program's cycle duration, which timer multiplies by outside a loop
      */
     public AnnTranslator(long clock) {
+        this(clock, TemporalStyle.QUANTIFIED);
+    }
+
+    /**
+     * @param style whether temporal operators are written out as quantifiers or applied as
+     *              the operators of ReflexTemporal.thy
+     */
+    public AnnTranslator(long clock, TemporalStyle style) {
         this.clock = new Term.Var(Long.toString(clock));
+        this.style = style;
+    }
+
+    public TemporalStyle getStyle() {
+        return style;
     }
 
     /** Definitions in scope, which a {@code define} annotation adds to. */
@@ -145,6 +169,264 @@ public final class AnnTranslator {
     }
 
     /**
+     * What an invariant still owes where its scale is left - the extra condition of
+     * TranslationModification.tex.
+     *
+     * <p>{@code within} is only enforced at the boundaries of its scale: a window opened
+     * less than its time ago, and not yet discharged, is forced to discharge at a later
+     * boundary - and when the scale ends first, no later boundary comes. So at each point
+     * the scale may be left (the end of a loop, a process leaving a state, a process
+     * stopping) every such window must already be discharged:
+     * {@code \<forall> j\<in>[w0,e]. psi@j \<and> \<Delta>(j,e) < T \<longrightarrow>
+     * \<exists> k\<in>(j,e]. phi@k} for {@code within(psi, T, phi)}, and likewise from the
+     * window start for {@code within(T, phi)}. Older windows need nothing: the invariant
+     * forced phi once the time was up.
+     *
+     * <p>A {@code within} is owed only where the invariant would have checked it, so what
+     * enables the check is kept around the obligation: the antecedent of an implication,
+     * the other side of a disjunction, a quantifier's range, the trigger of an enclosing
+     * {@code on} or {@code during} and the interrupt of the latter, the young window of
+     * {@code stable}, and the scope - the process in the state, or running. What owes
+     * nothing drops out: a conjunct without a {@code within}, a {@code within} read at
+     * another point (under {@code previously}, {@code once}, a scope...), and one under a
+     * negation, which is not an obligation at all.
+     *
+     * <p>The exit point is the state just before the scale is left. For a state or a
+     * process it is mid-cycle, not a boundary, but it is where the scale ends, so it counts
+     * as a point where phi - or {@code during}'s interrupt - may have been seen: a program
+     * that switches the thing off and then leaves discharges the window.
+     *
+     * @param entry the state the loop was entered at, for a loop invariant; null otherwise
+     * @return the obligation, or null when the invariant leaves nothing pending
+     */
+    public Term translateExit(Annotation annotation, Term at, Scale invariantScale,
+                              String owningProcess, String owningState, Term entry) {
+        if (annotation.isForeignLanguage() || annotation.getBody() == null) {
+            return null;
+        }
+        scale = invariantScale;
+        floor = invariantScale == Scale.FOR ? entry : null;
+        process = owningProcess;
+        pstate = owningState;
+        preOpState = at;
+
+        Term savedState = state;
+        Term savedWindow = windowStart;
+        state = at;
+        windowStart = null;
+        Term owed = exit(annotation.getBody());
+        state = savedState;
+        windowStart = savedWindow;
+        floor = null;
+        if (owed == null) {
+            return null;
+        }
+        Term scope = scopeGuard(at, invariantScale, owningProcess, owningState);
+        return Terms.TRUE.equals(scope) ? owed : Terms.implication(scope, owed);
+    }
+
+    /**
+     * The exit form of a formula at {@link #state}, the exit point: what of it is still
+     * owed there, or null when nothing is.
+     */
+    private Term exit(AnnExpr expr) {
+        if (expr instanceof AnnExpr.Binary binary
+                && (binary.getOp() == AnnExpr.BinaryOp.AND || binary.getOp() == AnnExpr.BinaryOp.OR)) {
+            Term left = exit(binary.getLeft());
+            Term right = exit(binary.getRight());
+            if (left == null && right == null) {
+                return null;
+            }
+            if (binary.getOp() == AnnExpr.BinaryOp.AND) {
+                // A conjunct owing nothing is no condition on the other.
+                return left == null ? right : right == null ? left
+                        : Terms.conjunction(List.of(left, right));
+            }
+            // The side owing nothing is what spares the other: it stays as written.
+            return Terms.disjunction(List.of(
+                    left != null ? left : translate(binary.getLeft()),
+                    right != null ? right : translate(binary.getRight())));
+        }
+        if (expr instanceof AnnExpr.Implication implication) {
+            Term owed = exit(implication.getRight());
+            return owed == null ? null
+                    : Terms.implication(translate(implication.getLeft()), owed);
+        }
+        if (expr instanceof AnnExpr.Equivalence equivalence) {
+            // Each direction is an implication whose consequent may owe something.
+            List<Term> parts = new ArrayList<>();
+            Term right = exit(equivalence.getRight());
+            if (right != null) {
+                parts.add(Terms.implication(translate(equivalence.getLeft()), right));
+            }
+            Term left = exit(equivalence.getLeft());
+            if (left != null) {
+                parts.add(Terms.implication(translate(equivalence.getRight()), left));
+            }
+            return parts.isEmpty() ? null : Terms.conjunction(parts);
+        }
+        if (expr instanceof AnnExpr.Quantifier quantifier) {
+            return quantifierExit(quantifier);
+        }
+        if (expr instanceof AnnExpr.Call call) {
+            return definitionExit(call.getName(), call.getArguments());
+        }
+        if (expr instanceof AnnExpr.VarRef ref && !locals.containsKey(ref.getName())
+                && definitions.containsKey(ref.getName())) {
+            return definitionExit(ref.getName(), List.of());
+        }
+        if (expr instanceof AnnExpr.Temporal temporal) {
+            return switch (temporal.getKind()) {
+                case WITHIN_SINCE -> withinSinceExit(
+                        temporal.getFirst(), temporal.getSecond(), temporal.getThird());
+                case WITHIN -> withinExit(temporal.getFirst(), temporal.getSecond());
+                case DURING -> duringExit(
+                        temporal.getFirst(), temporal.getSecond(), temporal.getThird());
+                case ON -> onExit(temporal.getFirst(), temporal.getSecond());
+                case STABLE -> {
+                    Term owed = exit(temporal.getSecond());
+                    yield owed == null ? null : Terms.implication(
+                            elapsedBelow(requireWindow("stable"), state, temporal.getFirst()), owed);
+                }
+                case STABLE_SINCE -> {
+                    Term owed = exit(temporal.getThird());
+                    yield owed == null ? null : Terms.implication(
+                            cooldownTerm(temporal.getFirst(), temporal.getSecond()), owed);
+                }
+                // These read their operand at other points than the exit.
+                default -> null;
+            };
+        }
+        // A negation, a comparison, a read: nothing owed.
+        return null;
+    }
+
+    /** The exit form at the same point under another window, restoring the window after. */
+    private Term exitUnder(Term window, AnnExpr body) {
+        Term saved = windowStart;
+        windowStart = window;
+        Term owed = exit(body);
+        windowStart = saved;
+        return owed;
+    }
+
+    /**
+     * Where a window may be seen discharged, or interrupted, before the scale ends: a
+     * boundary of the scale, or the exit point itself.
+     */
+    private Term exitPoint(Term point) {
+        return Terms.disjunction(List.of(boundary(point), new Term.Infix("=", point, state)));
+    }
+
+    /**
+     * {@code within(psi, t, phi)} at the exit: every window opened less than t ago has seen
+     * phi since it opened.
+     */
+    private Term withinSinceExit(AnnExpr trigger, AnnExpr threshold, AnnExpr phi) {
+        Term reference = state;
+        Term opened = freshState();
+        List<Term> pending = new ArrayList<>(historyBounds(opened, reference, windowOrFloor()));
+        pending.add(at(opened, windowStart, trigger));
+        pending.add(elapsedBelow(opened, reference, threshold));
+
+        Term seen = freshState();
+        Term discharged = Terms.exists(seen, Terms.conjunction(List.of(
+                Terms.strictlyBefore(opened, seen), Terms.substate(seen, reference),
+                exitPoint(seen), at(seen, opened, phi))));
+        return Terms.forall(opened, Terms.implication(Terms.conjunction(pending), discharged));
+    }
+
+    /** {@code within(t, phi)} at the exit: a window still young has already seen phi. */
+    private Term withinExit(AnnExpr threshold, AnnExpr phi) {
+        Term window = requireWindow("within");
+        Term seen = freshState();
+        Term discharged = Terms.exists(seen, Terms.conjunction(List.of(
+                Terms.substate(window, seen), Terms.substate(seen, state),
+                exitPoint(seen), at(seen, window, phi))));
+        return Terms.implication(elapsedBelow(window, state, threshold), discharged);
+    }
+
+    /**
+     * {@code during} at the exit: for every window the trigger opened and nothing has
+     * interrupted, what its body owes at the exit, measured from that window.
+     */
+    private Term duringExit(AnnExpr trigger, AnnExpr interrupt, AnnExpr body) {
+        Term reference = state;
+        Term triggered = freshState();
+        Term owed = exitUnder(triggered, body);
+        if (owed == null) {
+            return null;
+        }
+        List<Term> condition = new ArrayList<>(historyBounds(triggered, reference, windowOrFloor()));
+        condition.add(at(triggered, windowStart, trigger));
+
+        Term interrupted = freshState();
+        Term uninterrupted = Terms.forall(interrupted, Terms.implication(
+                Terms.conjunction(List.of(Terms.strictlyBefore(triggered, interrupted),
+                        Terms.substate(interrupted, reference), exitPoint(interrupted))),
+                Terms.not(at(interrupted, triggered, interrupt))));
+        return Terms.forall(triggered, Terms.implication(Terms.conjunction(condition),
+                Terms.implication(uninterrupted, owed)));
+    }
+
+    /** {@code on} at the exit: for every window the trigger opened, what the property owes. */
+    private Term onExit(AnnExpr trigger, AnnExpr property) {
+        Term reference = state;
+        Term triggered = freshState();
+        Term owed = exitUnder(triggered, property);
+        if (owed == null) {
+            return null;
+        }
+        List<Term> condition = new ArrayList<>(historyBounds(triggered, reference, windowOrFloor()));
+        condition.add(at(triggered, windowStart, trigger));
+        return Terms.forall(triggered, Terms.implication(Terms.conjunction(condition), owed));
+    }
+
+    /** A quantifier keeps its range as the condition under which its body owes something. */
+    private Term quantifierExit(AnnExpr.Quantifier quantifier) {
+        List<Term> bound = new ArrayList<>();
+        List<Term> conditions = new ArrayList<>();
+        Map<String, Term> saved = new HashMap<>(locals);
+        for (AnnExpr.BoundVar variable : quantifier.getVariables()) {
+            Term name = new Term.Var(variable.getName());
+            locals.put(variable.getName(), name);
+            bound.add(name);
+            Term membership = domainMembership(name, variable.getDomain());
+            if (membership != null) {
+                conditions.add(membership);
+            }
+        }
+        Term owed = exit(quantifier.getBody());
+        locals.clear();
+        locals.putAll(saved);
+        if (owed == null) {
+            return null;
+        }
+        Term condition = Terms.conjunction(conditions);
+        return quantifier.getKind() == AnnExpr.Quantifier.Kind.FORALL
+                ? Terms.forall(bound, Terms.implication(condition, owed))
+                : Terms.exists(bound, Terms.conjunction(List.of(condition, owed)));
+    }
+
+    /** A definition owes what its body owes, its parameters bound as for translation. */
+    private Term definitionExit(String name, List<AnnExpr> arguments) {
+        AnnDefinition definition = definitions.get(name);
+        if (definition == null) {
+            throw new IllegalStateException("annotation uses an undefined name: " + name);
+        }
+        List<Term> values = new ArrayList<>();
+        arguments.forEach(argument -> values.add(translate(argument)));
+        Map<String, Term> saved = new HashMap<>(locals);
+        for (int i = 0; i < definition.parameters().size() && i < values.size(); i++) {
+            locals.put(definition.parameters().get(i), values.get(i));
+        }
+        Term owed = exit(definition.body());
+        locals.clear();
+        locals.putAll(saved);
+        return owed;
+    }
+
+    /**
      * A loop invariant referred to by name, stated at one state: {@code loopInv0 t0 t}.
      *
      * <p>Every loop is cut this way, whether or not an invariant was written for it, so a
@@ -195,6 +477,16 @@ public final class AnnTranslator {
      * narrows the invariant to when the process is running, or in one state.
      */
     private Term wrapInvariant(Template template, Term reference) {
+        if (style == TemporalStyle.EXPLICIT) {
+            // Always G Q s: the wrap as an operator, the scope and the body as conditions.
+            Term guardState = freshState();
+            Term bodyState = freshState();
+            Term scope = scopeGuard(guardState, scale, process, pstate);
+            return applied("Always", new Term.Lambda(List.of(nameOf(guardState)), scope),
+                    new Term.Lambda(List.of(nameOf(bodyState)),
+                            Term.substitute(template.body(), template.hole(), bodyState)),
+                    reference);
+        }
         return invariantWrapper(template.body(), template.hole(), reference, freshState(),
                 scale, process, pstate);
     }
@@ -563,6 +855,9 @@ public final class AnnTranslator {
      * simply has no witness, which is what makes the operator safe at the start of a scale.
      */
     private Term previouslyTerm(AnnExpr phi) {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("Previously", scaleTerm(), condition(phi), state);
+        }
         Term earlier = freshState();
         List<Term> condition = new ArrayList<>();
         if (floor != null) {
@@ -575,6 +870,9 @@ public final class AnnTranslator {
 
     /** At the next boundary: the same question the other way round the order. */
     private Term nextTerm(AnnExpr phi) {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("Next", scaleTerm(), condition(phi), state);
+        }
         Term later = freshState();
         Term condition = adjacent(state, later);
         return Terms.exists(later,
@@ -583,6 +881,9 @@ public final class AnnTranslator {
 
     /** At some boundary this scale has reached, this one included. */
     private Term onceTerm(AnnExpr phi) {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("Once", scaleTerm(), condition(phi), state);
+        }
         Term earlier = freshState();
         List<Term> condition = new ArrayList<>(historyBounds(earlier, state, floor));
         condition.add(at(earlier, windowStart, phi));
@@ -599,6 +900,9 @@ public final class AnnTranslator {
      * rather than sitting inside one.
      */
     private Term duringTerm(AnnExpr trigger, AnnExpr interrupt, AnnExpr body) {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("During", scaleTerm(), lowerBound(), condition(trigger), windowed(interrupt), windowed(body), state);
+        }
         Term reference = state;
         Term triggered = freshState();
         List<Term> condition =
@@ -628,6 +932,9 @@ public final class AnnTranslator {
      * the property measures from it.
      */
     private Term onTerm(AnnExpr trigger, AnnExpr property) {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("On", scaleTerm(), lowerBound(), condition(trigger), windowed(property), state);
+        }
         Term reference = state;
         Term triggered = freshState();
         List<Term> condition =
@@ -639,6 +946,9 @@ public final class AnnTranslator {
 
     /** The condition held recently enough: at some boundary less than t ago. */
     private Term cooldownTerm(AnnExpr phi, AnnExpr threshold) {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("Cooldown", scaleTerm(), unit(), lowerBound(), condition(phi), translate(threshold), state);
+        }
         Term reference = state;
         Term when = freshState();
         List<Term> condition = new ArrayList<>(historyBounds(when, reference, windowOrFloor()));
@@ -654,6 +964,9 @@ public final class AnnTranslator {
 
     /** Either the condition has held somewhere in the window, or there is still time. */
     private Term withinTerm(AnnExpr threshold, AnnExpr phi) {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("Within", scaleTerm(), unit(), requireWindow("within"), condition(phi), translate(threshold), state);
+        }
         Term window = requireWindow("within");
         Term later = freshState();
         List<Term> condition = new ArrayList<>(historyBounds(later, state, window));
@@ -674,6 +987,9 @@ public final class AnnTranslator {
      * {@code during(psi, phi, !timer(t))}, phi being what ends the wait.
      */
     private Term withinSinceTerm(AnnExpr trigger, AnnExpr threshold, AnnExpr phi) {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("WithinSince", scaleTerm(), unit(), lowerBound(), condition(trigger), translate(threshold), windowed(phi), state);
+        }
         AnnExpr notElapsed = new AnnExpr.Unary(AnnExpr.UnaryOp.NOT,
                 new AnnExpr.Temporal(AnnExpr.Temporal.Kind.TIMER, threshold, null, null));
         return duringTerm(trigger, phi, notElapsed);
@@ -737,6 +1053,45 @@ public final class AnnTranslator {
         }
     }
 
+    // ------------------------------------------------------- the operators as predicates
+
+    /** The scale history is read on: the program's cycles, or the run of a loop from its entry. */
+    private Term scaleTerm() {
+        return scale == Scale.FOR && floor != null ? new Term.App("Loop", List.of(floor)) : new Term.Var("Env");
+    }
+
+    /** What one boundary counts for in a duration: the clock outside a loop, one inside. */
+    private Term unit() {
+        return scale == Scale.FOR ? new Term.Var("1") : clock;
+    }
+
+    /** Where an operator opening no window of its own starts looking. */
+    private Term lowerBound() {
+        Term lower = windowOrFloor();
+        return lower != null ? lower : Terms.emptyState();
+    }
+
+    /** A condition as a function of the state it is read at, under the current window. */
+    private Term condition(AnnExpr phi) {
+        Term point = freshState();
+        return new Term.Lambda(List.of(nameOf(point)), at(point, windowStart, phi));
+    }
+
+    /** A condition read inside a window: a function of the window's start and of its own state. */
+    private Term windowed(AnnExpr phi) {
+        Term window = freshState();
+        Term point = freshState();
+        return new Term.Lambda(List.of(nameOf(window), nameOf(point)), at(point, window, phi));
+    }
+
+    private static Term applied(String operator, Term... arguments) {
+        return new Term.App(operator, List.of(arguments));
+    }
+
+    private static String nameOf(Term variable) {
+        return ((Term.Var) variable).name();
+    }
+
     // ------------------------------------------------------------------ scope
 
     private Term translateScope(AnnExpr.Scope scope) {
@@ -757,6 +1112,9 @@ public final class AnnTranslator {
      * value is unknown, rather than the formula around it being vacuously true.
      */
     private Term previousState() {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("PrevState", scaleTerm(), state);
+        }
         Term earlier = freshState();
         List<Term> condition = new ArrayList<>();
         if (floor != null) {
@@ -768,6 +1126,9 @@ public final class AnnTranslator {
 
     /** The most recent earlier state where the condition held. */
     private Term pastState(AnnExpr phi) {
+        if (style == TemporalStyle.EXPLICIT) {
+            return applied("PastState", scaleTerm(), condition(phi), state);
+        }
         Term when = freshState();
         List<Term> condition = new ArrayList<>(historyBounds(when, state, floor));
         condition.add(at(when, windowStart, phi));

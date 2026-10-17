@@ -1,0 +1,555 @@
+package su.nsk.iae.reflex.smt;
+
+import su.nsk.iae.reflex.ir.IrDecl;
+import su.nsk.iae.reflex.ir.IrProgram;
+import su.nsk.iae.reflex.term.Term;
+import su.nsk.iae.reflex.vc.IsabelleRenderer;
+import su.nsk.iae.reflex.vc.VcStatement;
+import su.nsk.iae.reflex.vc.VerificationCondition;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Everything a program's conditions are stated against, in SMT-LIB: ReflexBase.smt2, and
+ * then the program's own theories - {@code ltime} on its clock, {@code constants},
+ * {@code inv}, the loop invariants and the extra invariants - translated from the same terms
+ * the Isabelle theories are printed from.
+ *
+ * <p>Built once per program; {@link #query} adds one condition to it.
+ */
+public final class SmtProgram {
+
+    /** The lemma layers of mainOverview.tex that a query may include. */
+    public enum Layer {
+        /** The theory and the program's definitions only. */
+        DEFINITIONS,
+        /** And the base lemmas: facts of the state model proved in ReflexLemmas.thy. */
+        BASE
+    }
+
+    /** A loop invariant: its name, and its formula over {@code t0} and {@code s}, or null. */
+    public record LoopInvariant(String name, Term formula) {
+    }
+
+    /** An extra invariant: its name, and its formula over {@code s}. */
+    public record ExtraInvariant(String name, Term formula) {
+    }
+
+    private static final String BASE = resource("ReflexTheory/ReflexBase.smt2");
+    private static final String LEMMAS = resource("ReflexTheory/ReflexLemmas.smt2");
+    private static final String TEMPORAL = resource("ReflexTheory/ReflexTemporal.smt2");
+    private static final String TEMPORAL_LEMMAS = resource("ReflexTheory/ReflexTemporalLemmas.smt2");
+
+    private final long clock;
+    private final boolean temporal;
+    private final String definitions;
+    private final String programLemmas;
+    private final List<String> declarations;
+    private final List<String> axioms;
+    private final Map<String, String> axiomOwners;
+    private final Map<String, Integer> predicates;
+    private final int choicesUsed;
+    /** The conjuncts of {@code inv}, each a definition of its own, so a goal can be one of them. */
+    private final List<String> invariantParts = new ArrayList<>();
+
+    /**
+     * @param globalInvariants the conjuncts of {@code inv} besides {@code constants}, over
+     *                         {@code s}: the invariants written on the program, its processes
+     *                         and their states
+     * @param highExtras       the extra invariants {@code inv} also conjoins
+     * @param selectedExtras   the mid and low ones, which make up {@code combinedName}
+     */
+    public SmtProgram(IrProgram program, long clock, List<Term> globalInvariants,
+                      List<LoopInvariant> loopInvariants, List<ExtraInvariant> highExtras,
+                      List<ExtraInvariant> selectedExtras, String combinedName) {
+        this(program, clock, globalInvariants, loopInvariants, highExtras, selectedExtras, combinedName, false);
+    }
+
+    /**
+     * @param temporal whether the annotations were translated with their temporal operators
+     *                 applied, so ReflexTemporal.smt2 - and in the base layer its step lemmas -
+     *                 is part of every query
+     */
+    public SmtProgram(IrProgram program, long clock, List<Term> globalInvariants,
+                      List<LoopInvariant> loopInvariants, List<ExtraInvariant> highExtras,
+                      List<ExtraInvariant> selectedExtras, String combinedName, boolean temporal) {
+        this.clock = clock;
+        this.temporal = temporal;
+        this.predicates = new LinkedHashMap<>();
+        loopInvariants.forEach(loop -> predicates.put(loop.name(), 2));
+        highExtras.forEach(extra -> predicates.put(extra.name(), 1));
+        selectedExtras.forEach(extra -> predicates.put(extra.name(), 1));
+        predicates.put(combinedName, 1);
+
+        SmtRenderer renderer = new SmtRenderer(predicates, 0);
+        StringBuilder body = new StringBuilder();
+        body.append(constants(program, renderer));
+        for (LoopInvariant loop : loopInvariants) {
+            body.append(loopInvariant(loop, renderer));
+        }
+        List<ExtraInvariant> extras = new ArrayList<>(highExtras);
+        extras.addAll(selectedExtras);
+        for (ExtraInvariant extra : extras) {
+            body.append("(define-fun ").append(SmtRenderer.symbol(extra.name())).append(" ((s State)) Bool ")
+                    .append(overState(renderer, extra.formula())).append(")\n");
+        }
+        List<String> combined = new ArrayList<>();
+        selectedExtras.forEach(extra -> combined.add("(" + SmtRenderer.symbol(extra.name()) + " s)"));
+        body.append("(define-fun ").append(SmtRenderer.symbol(combinedName)).append(" ((s State)) Bool ")
+                .append(and(combined)).append(")\n");
+
+        List<String> conjuncts = new ArrayList<>();
+        conjuncts.add("(constants s)");
+        for (Term invariant : globalInvariants) {
+            conjuncts.add(overState(renderer, invariant));
+        }
+        highExtras.forEach(extra -> conjuncts.add("(" + SmtRenderer.symbol(extra.name()) + " s)"));
+        List<String> named = new ArrayList<>();
+        for (int i = 0; i < conjuncts.size(); i++) {
+            String part = "inv_" + i;
+            invariantParts.add(part);
+            body.append("(define-fun ").append(part).append(" ((s State)) Bool ").append(conjuncts.get(i)).append(")\n");
+            named.add("(" + part + " s)");
+        }
+        body.append("(define-fun inv ((s State)) Bool ").append(and(named)).append(")\n");
+
+        this.definitions = body.toString();
+        this.declarations = List.copyOf(renderer.declarations());
+        this.axioms = List.copyOf(renderer.axioms());
+        this.axiomOwners = Map.copyOf(renderer.axiomOwners());
+        this.choicesUsed = renderer.nextChoice();
+        this.programLemmas = "; ltime counts the clock from zero: it is a nat, and ltime_mult of the program theory\n"
+                + "(assert (forall ((s State) (p String)) (! (and (>= (ltime s p) 0) (= (mod (ltime s p) "
+                + clock + ") 0)) :pattern ((ltime s p)))))\n";
+    }
+
+    /**
+     * A condition translated once and asked about in parts.
+     *
+     * <p>What it shows is split at its top-level conjunctions - for a cycle, at the conjuncts
+     * of {@code inv} - and each part is a query of its own, as {@code intro conjI} splits
+     * the goal in Isabelle. The condition holds when every part does. Asked all at once the
+     * solver has to refute a disjunction of quantified negations, which it does far worse
+     * than each of them alone.
+     */
+    public final class Prepared {
+        private final String body;
+        private final List<String> goals;
+        private final List<String> labels;
+        private final Context context;
+
+        private Prepared(String body, List<String> goals, List<String> labels) {
+            this.body = body;
+            this.goals = goals;
+            this.labels = labels;
+            this.context = context(body + String.join("\n", goals));
+        }
+
+        public int goalCount() {
+            return goals.size();
+        }
+
+        /**
+         * What is particular to this program and condition: the program's definitions - inv,
+         * the loop and extra invariants - and the condition's assumptions and goals, without
+         * the theory every program shares.
+         */
+        public String conditionText() {
+            return context.text() + body + String.join("\n", goals);
+        }
+
+        /** What a part says, for the report: the conjunct of inv, or the formula's position. */
+        public String label(int goal) {
+            return labels.get(goal);
+        }
+
+        /** The script asking whether a part can fail. Unsat means it holds. */
+        public String script(Layer layer, int goal) {
+            return prelude(layer, context) + body + "(assert (! (not " + goals.get(goal) + ") :named goal))\n"
+                    + "(check-sat)\n"
+                    // Answered only when the check is sat: the counterexample.
+                    + "(get-model)\n";
+        }
+    }
+
+    /**
+     * Translates a condition: its assumptions, and the parts of what it shows.
+     *
+     * @throws SmtRenderer.Untranslatable when something in it has no SMT reading
+     */
+    public Prepared prepare(VerificationCondition condition) {
+        SmtRenderer renderer = new SmtRenderer(predicates, choicesUsed);
+        Map<String, SmtRenderer.Sort> declared = new LinkedHashMap<>();
+        // Every name a statement introduces first, so the terms rendered after know them.
+        for (VcStatement statement : condition.getStatements()) {
+            introduced(statement).forEach((name, sort) -> {
+                declared.putIfAbsent(name, sort);
+                renderer.declareFree(name, sort);
+            });
+        }
+        declared.putIfAbsent(IsabelleRenderer.FINAL_STATE, SmtRenderer.Sort.STATE);
+        renderer.declareFree(IsabelleRenderer.FINAL_STATE, SmtRenderer.Sort.STATE);
+
+        List<String> commands = new ArrayList<>();
+        int counter = 0;
+        for (VcStatement statement : condition.getStatements()) {
+            if (statement instanceof VcStatement.Invariant s) {
+                commands.add(assertion("base_inv", "(inv " + s.state() + ")"));
+                commands.add(assertion(s.state() + "_boundary", "(toEnvP " + s.state() + ")"));
+            } else if (statement instanceof VcStatement.Assumption s) {
+                commands.add(assertion(s.label(), renderer.formula(s.formula())));
+            } else if (statement instanceof VcStatement.OpaqueState s) {
+                commands.add(assertion(s.target(), "(and (toEnvP " + s.target() + ") (substate "
+                        + s.source() + " " + s.target() + "))"));
+            } else if (statement instanceof VcStatement.EmptyState s) {
+                commands.add(assertion(s.target(), "(= " + s.target() + " emptyState)"));
+            } else if (statement instanceof VcStatement.ProcessInState s) {
+                commands.add(assertion(s.state() + "_state", "(= (getPstate " + s.state() + " "
+                        + SmtRenderer.string(s.process()) + ") " + SmtRenderer.string(s.pstate()) + ")"));
+            } else if (statement instanceof VcStatement.Condition s) {
+                commands.add(assertion(s.state() + "_condition_" + counter++,
+                        renderer.expression(s.expr(), SmtRenderer.symbol(s.state()))));
+            } else if (statement instanceof VcStatement.Assign s) {
+                String value = renderer.value(s.value(), s.variable().getResultType(), s.source());
+                commands.add(assertion(s.target(), "(= " + s.target() + " (setVarVal " + s.source() + " "
+                        + SmtRenderer.string(s.variable().getName()) + " "
+                        + renderer.accessPathOf(s.variable(), s.source()) + " " + value + "))"));
+            } else if (statement instanceof VcStatement.InputChoice s) {
+                if (SmtRenderer.sortOf(s.type()) == SmtRenderer.Sort.NAT) {
+                    commands.add(assertion(s.variable() + "_nat",
+                            "(>= " + SmtRenderer.symbol(s.variable()) + " 0)"));
+                }
+                commands.add(assertion(s.target(), "(= " + s.target() + " (setVarVal " + s.source() + " "
+                        + SmtRenderer.string(s.variable()) + " pnil (" + SmtRenderer.constructor(s.type())
+                        + " " + SmtRenderer.symbol(s.variable()) + ")))"));
+            } else if (statement instanceof VcStatement.SetProcessState s) {
+                commands.add(assertion(s.target(), "(= " + s.target() + " (setPstate " + s.source() + " "
+                        + SmtRenderer.string(s.process()) + " " + SmtRenderer.string(s.pstate()) + "))"));
+            } else if (statement instanceof VcStatement.ResetTimer s) {
+                commands.add(assertion(s.target(), "(= " + s.target() + " (reset " + s.source() + " "
+                        + SmtRenderer.string(s.process()) + "))"));
+            } else if (statement instanceof VcStatement.ToEnv s) {
+                commands.add(assertion(s.target(), "(= " + s.target() + " (toEnv " + s.source() + "))"));
+            } else if (statement instanceof VcStatement.Final s) {
+                commands.add(assertion(s.target(), "(= " + s.target() + " " + s.source() + ")"));
+            } else if (statement instanceof VcStatement.TimeoutCheck s) {
+                String comparison = s.exceeded() ? ">=" : "<";
+                commands.add(assertion(s.state() + "_timeout_" + counter++, "(" + comparison + " (ltime "
+                        + s.state() + " " + SmtRenderer.string(s.process()) + ") "
+                        + renderer.duration(s.duration(), IsabelleRenderer.FINAL_STATE) + ")"));
+            } else {
+                throw new SmtRenderer.Untranslatable(
+                        "no SMT reading of " + statement.getClass().getSimpleName());
+            }
+        }
+
+        Term conclusion = condition.getConclusion();
+        List<String> goals = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        if (conclusion == null) {
+            String at = SmtRenderer.symbol(condition.getFinalState());
+            for (String part : invariantParts) {
+                goals.add("(" + part + " " + at + ")");
+                labels.add(part);
+            }
+        } else {
+            List<Term> parts = new ArrayList<>();
+            conjuncts(conclusion, parts);
+            for (int i = 0; i < parts.size(); i++) {
+                goals.add(renderer.formula(parts.get(i)));
+                labels.add("conjunct " + i);
+            }
+        }
+
+        StringBuilder script = new StringBuilder();
+        for (String name : renderer.undeclaredNames()) {
+            if (!declared.containsKey(name)) {
+                // A free name no statement introduced: a loop's entry state, most often.
+                SmtRenderer.Sort sort = freeSort(name, condition, renderer);
+                script.append("(declare-const ").append(SmtRenderer.symbol(name)).append(" ")
+                        .append(SmtRenderer.smtSort(sort)).append(")\n");
+                if (sort == SmtRenderer.Sort.NAT) {
+                    script.append("(assert (>= ").append(SmtRenderer.symbol(name)).append(" 0))\n");
+                }
+            }
+        }
+        for (Map.Entry<String, SmtRenderer.Sort> entry : declared.entrySet()) {
+            script.append("(declare-const ").append(SmtRenderer.symbol(entry.getKey())).append(" ")
+                    .append(SmtRenderer.smtSort(entry.getValue())).append(")\n");
+        }
+        renderer.declarations().forEach(d -> script.append(d).append('\n'));
+        renderer.axioms().forEach(a -> script.append(a).append('\n'));
+        uniquelyNamed(commands).forEach(command -> script.append(command).append('\n'));
+        return new Prepared(script.toString(), goals, labels);
+    }
+
+    /**
+     * The program's definitions a condition reaches - those it names, and those they name in
+     * turn - and whether any of them, or the condition, uses a temporal operator. The rest is
+     * left out of its queries: what is never mentioned cannot help, and the solver pays for
+     * every quantified axiom it is given, enumerative instantiation most of all.
+     */
+    private record Context(List<String> declarations, List<String> definitions, List<String> axioms,
+                           boolean temporal) {
+        String text() {
+            return String.join("\n", declarations) + String.join("\n", definitions) + String.join("\n", axioms);
+        }
+    }
+
+    private static final java.util.regex.Pattern SYMBOL = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    private static final java.util.Set<String> TEMPORAL_SYMBOLS = java.util.Set.of("Previously", "Next", "Once",
+            "During", "On", "Cooldown", "Within", "WithinSince", "PrevState", "PastState", "Always",
+            "holds1", "holds2", "Env", "Loop", "Pred1", "Pred2");
+    private static final java.util.regex.Pattern DEFINED = java.util.regex.Pattern.compile("^\\((?:define-fun|declare-fun) (\\S+)");
+
+    private Context context(String seed) {
+        // What each program-level name stands for: its definition or declaration, and axioms.
+        Map<String, List<String>> texts = new LinkedHashMap<>();
+        List<String> definitionLines = definitions.lines().filter(l -> !l.isBlank()).toList();
+        for (String line : declarations) {
+            texts.computeIfAbsent(definedName(line), k -> new ArrayList<>()).add(line);
+        }
+        for (String line : definitionLines) {
+            texts.computeIfAbsent(definedName(line), k -> new ArrayList<>()).add(line);
+        }
+        for (String axiom : axioms) {
+            texts.computeIfAbsent(axiomOwners.getOrDefault(axiom, ""), k -> new ArrayList<>()).add(axiom);
+        }
+        java.util.Set<String> reached = new java.util.HashSet<>();
+        java.util.Deque<String> pending = new java.util.ArrayDeque<>(symbols(seed));
+        boolean usesTemporal = false;
+        while (!pending.isEmpty()) {
+            String name = pending.pop();
+            if (TEMPORAL_SYMBOLS.contains(name)) {
+                usesTemporal = true;
+            }
+            if (!texts.containsKey(name) || !reached.add(name)) {
+                continue;
+            }
+            texts.get(name).forEach(text -> pending.addAll(symbols(text)));
+        }
+        List<String> keptDeclarations = declarations.stream().filter(l -> reached.contains(definedName(l))).toList();
+        List<String> keptDefinitions = definitionLines.stream().filter(l -> reached.contains(definedName(l))).toList();
+        List<String> keptAxioms = axioms.stream().filter(a -> reached.contains(axiomOwners.getOrDefault(a, ""))).toList();
+        return new Context(keptDeclarations, keptDefinitions, keptAxioms, temporal && usesTemporal);
+    }
+
+    private static String definedName(String line) {
+        java.util.regex.Matcher matcher = DEFINED.matcher(line);
+        return matcher.find() ? matcher.group(1) : "";
+    }
+
+    private static List<String> symbols(String text) {
+        List<String> found = new ArrayList<>();
+        java.util.regex.Matcher matcher = SYMBOL.matcher(text);
+        while (matcher.find()) {
+            found.add(matcher.group());
+        }
+        return found;
+    }
+
+    /** The whole condition as one query, every part at once. */
+    public String query(VerificationCondition condition, Layer layer) {
+        Prepared prepared = prepare(condition);
+        StringBuilder all = new StringBuilder();
+        for (int i = 0; i < prepared.goals.size(); i++) {
+            all.append(' ').append(prepared.goals.get(i));
+        }
+        String goal = prepared.goals.size() == 1 ? prepared.goals.get(0) : "(and" + all + ")";
+        return prelude(layer, prepared.context) + prepared.body + "(assert (! (not " + goal + ") :named goal))\n(check-sat)\n";
+    }
+
+    private static void conjuncts(Term term, List<Term> parts) {
+        if (term instanceof Term.Infix infix && infix.operator().equals("\\<and>")) {
+            conjuncts(infix.left(), parts);
+            conjuncts(infix.right(), parts);
+        } else {
+            parts.add(term);
+        }
+    }
+
+    /** The names a statement brings into a condition, with their sorts. */
+    private static Map<String, SmtRenderer.Sort> introduced(VcStatement statement) {
+        Map<String, SmtRenderer.Sort> names = new LinkedHashMap<>();
+        SmtRenderer.Sort state = SmtRenderer.Sort.STATE;
+        if (statement instanceof VcStatement.Invariant s) {
+            names.put(s.state(), state);
+        } else if (statement instanceof VcStatement.OpaqueState s) {
+            names.put(s.source(), state);
+            names.put(s.target(), state);
+        } else if (statement instanceof VcStatement.EmptyState s) {
+            names.put(s.target(), state);
+        } else if (statement instanceof VcStatement.ProcessInState s) {
+            names.put(s.state(), state);
+        } else if (statement instanceof VcStatement.Condition s) {
+            names.put(s.state(), state);
+        } else if (statement instanceof VcStatement.Assign s) {
+            names.put(s.source(), state);
+            names.put(s.target(), state);
+        } else if (statement instanceof VcStatement.InputChoice s) {
+            names.put(s.source(), state);
+            names.put(s.target(), state);
+            names.put(s.variable(), SmtRenderer.sortOf(s.type()));
+        } else if (statement instanceof VcStatement.SetProcessState s) {
+            names.put(s.source(), state);
+            names.put(s.target(), state);
+        } else if (statement instanceof VcStatement.ResetTimer s) {
+            names.put(s.source(), state);
+            names.put(s.target(), state);
+        } else if (statement instanceof VcStatement.ToEnv s) {
+            names.put(s.source(), state);
+            names.put(s.target(), state);
+        } else if (statement instanceof VcStatement.Final s) {
+            names.put(s.source(), state);
+            names.put(s.target(), state);
+        } else if (statement instanceof VcStatement.TimeoutCheck s) {
+            names.put(s.state(), state);
+        }
+        return names;
+    }
+
+    /** The theory, the lemmas the layer asks for, and the program's definitions a condition reaches. */
+    private String prelude(Layer layer, Context context) {
+        StringBuilder prelude = new StringBuilder();
+        prelude.append("(set-option :produce-models true)\n");
+        prelude.append("(set-logic ALL)\n");
+        prelude.append(BASE).append('\n');
+        if (context.temporal()) {
+            prelude.append(TEMPORAL).append('\n');
+        }
+        prelude.append(ltime());
+        context.declarations().forEach(d -> prelude.append(d).append('\n'));
+        context.definitions().forEach(d -> prelude.append(d).append('\n'));
+        context.axioms().forEach(a -> prelude.append(a).append('\n'));
+        if (layer == Layer.BASE) {
+            prelude.append(LEMMAS).append('\n');
+            prelude.append(programLemmas);
+            if (context.temporal()) {
+                prelude.append(TEMPORAL_LEMMAS).append('\n');
+            }
+        }
+        return prelude.toString();
+    }
+
+    private String ltime() {
+        // One equation per constructor, as for the functions of ReflexBase.smt2.
+        return "(declare-fun ltime (State String) Int)\n"
+                + "(assert (forall ((p String)) (! (= (ltime emptyState p) 0) :pattern ((ltime emptyState p)))))\n"
+                + "(assert (forall ((s State) (v String) (w Val) (p String))\n"
+                + "  (! (= (ltime (setVar s v w) p) (ltime s p)) :pattern ((ltime (setVar s v w) p)))))\n"
+                + "(assert (forall ((s State) (p String))\n"
+                + "  (! (= (ltime (toEnv s) p) (+ (ltime s p) " + clock + ")) :pattern ((ltime (toEnv s) p)))))\n"
+                + "(assert (forall ((s State) (q String) (r String) (p String))\n"
+                + "  (! (= (ltime (setPstate s q r) p) (ite (= p q) 0 (ltime s p)))"
+                + " :pattern ((ltime (setPstate s q r) p)))))\n"
+                + "(assert (forall ((s State) (q String) (p String))\n"
+                + "  (! (= (ltime (reset s q) p) (ite (= p q) 0 (ltime s p))) :pattern ((ltime (reset s q) p)))))\n";
+    }
+
+    /** A free name's sort, read off how the condition's terms use it. */
+    private static SmtRenderer.Sort freeSort(String name, VerificationCondition condition,
+                                             SmtRenderer renderer) {
+        List<Term> terms = new ArrayList<>();
+        for (VcStatement statement : condition.getStatements()) {
+            if (statement instanceof VcStatement.Assumption s) {
+                terms.add(s.formula());
+            }
+        }
+        if (condition.getConclusion() != null) {
+            terms.add(condition.getConclusion());
+        }
+        for (Term term : terms) {
+            SmtRenderer.Sort sort = renderer.boundSort(name, term, new HashMap<>());
+            if (sort != SmtRenderer.Sort.INT) {
+                return sort;
+            }
+        }
+        return SmtRenderer.Sort.INT;
+    }
+
+    // ------------------------------------------------------------------ program theories
+
+    /** {@code constants s}: every constant has its declared value, as in the program theory. */
+    private static String constants(IrProgram program, SmtRenderer renderer) {
+        List<IrDecl.Constant> constants = new ArrayList<>(program.getConstants());
+        program.getNodes().forEach(node -> constants.addAll(node.getConstants()));
+        List<String> facts = new ArrayList<>();
+        for (IrDecl.Constant constant : constants) {
+            facts.add("(= (getVarVal s " + SmtRenderer.string(constant.getName()) + " pnil) "
+                    + renderer.value(constant.getValue(), constant.getType(), "s") + ")");
+        }
+        return "(define-fun constants ((s State)) Bool " + and(facts) + ")\n";
+    }
+
+    /**
+     * A loop invariant: defined where an annotation says what it is, uninterpreted where
+     * nothing does - as in LoopInvariants.thy.
+     */
+    private static String loopInvariant(LoopInvariant loop, SmtRenderer renderer) {
+        String name = SmtRenderer.symbol(loop.name());
+        if (loop.formula() == null) {
+            return "(declare-fun " + name + " (State State) Bool)\n";
+        }
+        return "(define-fun " + name + " ((t0 State) (s State)) Bool "
+                + renderer.formulaOver(loop.formula(), "t0", "s") + ")\n";
+    }
+
+    private static String overState(SmtRenderer renderer, Term formula) {
+        return renderer.formulaOver(formula, "s");
+    }
+
+    private static String and(List<String> parts) {
+        if (parts.isEmpty()) {
+            return "true";
+        }
+        return parts.size() == 1 ? parts.get(0) : "(and " + String.join(" ", parts) + ")";
+    }
+
+    private static String assertion(String label, String formula) {
+        return "(assert (! " + formula + " :named h_" + label.replaceAll("[^A-Za-z0-9_]", "_") + "))";
+    }
+
+    private static final java.util.regex.Pattern NAMED = java.util.regex.Pattern.compile(":named (h_[A-Za-z0-9_]+)\\)\\)$");
+
+    /**
+     * Assertion names made unique. Two statements can share a label - two processes found
+     * in their states at the same point both say {@code st4_state} - which Isabelle allows
+     * and SMT-LIB does not.
+     */
+    private static List<String> uniquelyNamed(List<String> commands) {
+        Map<String, Integer> seen = new HashMap<>();
+        List<String> renamed = new ArrayList<>();
+        for (String command : commands) {
+            java.util.regex.Matcher matcher = NAMED.matcher(command);
+            if (matcher.find()) {
+                String name = matcher.group(1);
+                int count = seen.merge(name, 1, Integer::sum);
+                if (count > 1) {
+                    command = command.substring(0, matcher.start(1)) + name + "_" + count
+                            + command.substring(matcher.end(1));
+                }
+            }
+            renamed.add(command);
+        }
+        return renamed;
+    }
+
+    private static String resource(String path) {
+        try (InputStream input = SmtProgram.class.getClassLoader().getResourceAsStream(path)) {
+            if (input == null) {
+                throw new IllegalStateException("Missing resource: " + path);
+            }
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+}

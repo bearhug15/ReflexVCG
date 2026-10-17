@@ -36,6 +36,16 @@ java -jar target/ReflexVCG-1.0-jar-with-dependencies.jar -s program.rcs [-o outD
 - `-a` discard conditions for impossible paths (default true)
 - `-x` extra invariants derived from the program's structure, by priority: `high` (default), `mid`,
   `low`, kind names, or `none` — see **Extra invariants** below and `extra-invariants.md`
+- `-p [cvc5]` try every condition with an SMT solver first and issue for Isabelle only those it does
+  not prove; `-p -` finds cvc5 (`-Dcvc5=`, `CVC5`, the PATH, or Isabelle's own under `ISABELLE_HOME`).
+  `--smt-timeout ms` (default 10000, one solver call: one part at one stage), `--smt-vc-timeout ms`
+  (the most one condition may take, all its parts and stages; default no limit), `--smt-threads n`,
+  `--keep-proved` (write proved conditions too, each with a comment naming the solver, stage and
+  time, and keep each part's query as `smt/<name>.part<k>.smt2`) — see **SMT discharge** below
+  and `smt-to-isabelle.md` on turning a solver's proof into an Isabelle one
+- `-t quantified|explicit` how temporal operators in annotations are written: out as quantifiers
+  over states (default), or applied as the operators of `ReflexTemporal.thy` — see **Temporal
+  operators as predicates** below
 
 ## Pipeline architecture
 
@@ -49,6 +59,7 @@ exactly one place, at the very end.
       4──▶ control-flow graph
       5──▶ VerificationCondition objects (symbolic)
       6──▶ .thy files
+      7──▶ SMT discharge: proved conditions taken back out   [only with -p]
 ```
 
 1. **Parse** — `NewReflex.g4` produces the tree; `ReflexAL.g4` parses annotations. Both live in
@@ -77,6 +88,10 @@ exactly one place, at the very end.
 6. **Render** — `vc/IsabelleRenderer` is the *only* class that knows Isabelle; `vc/VcWriter` writes the
    files. Values live in ReflexBase's `val` datatype: read with `getVarVal` then a projection
    (`theInt`/`theNat`/`theBool`/`theReal`), written through the matching constructor.
+
+7. **Discharge** (`smt/`, only with `-p`) — every condition is also translated into SMT-LIB and given to
+   cvc5; one it proves is removed from the output again, so numbering is the same with or without it.
+   `smt/SmtRenderer` is the only class that knows SMT-LIB, as `IsabelleRenderer` is for Isabelle.
 
 `ReflexVcg` wires it together; `Main` is the CLI.
 
@@ -124,7 +139,7 @@ exactly one place, at the very end.
   access path, rather than four typed getters. Reflex types map onto HOL as: signed ints → `int`,
   unsigned and `time` → `nat`, `bool` → `bool`, float/double → `real`. Changing codegen means keeping
   step with this file.
-- **Annotations reach the output five ways** (spec: `reflex-al-vc-generation-spec.md`, language:
+- **Annotations reach the output six ways** (spec: `reflex-al-vc-generation-spec.md`, language:
   `Reflex-AL.pdf`). `ann/AnnTranslator` turns a bound annotation into a `term/Term`; nothing else
   renders one.
   - `assume` — an obligation proving it (`ASSUME<n>.thy`), *and* an intermediate assumption in every
@@ -142,6 +157,24 @@ exactly one place, at the very end.
     iteration may start (once per loop, reading nothing of the body), `LOOPDECREASE<n>` that an
     iteration leaves it strictly smaller (once per path through the body). With the entry and step
     conditions these are what a termination argument rests on (spec §5.4).
+
+  - `within` where its scale ends — `within` is enforced only at boundaries of its scale, so a
+    window still open when a loop ends, a process leaves a state, or a process stops would be
+    silently dropped (TranslationModification.tex, kept in the main checkout). Each such point
+    gets a condition that every window opened less than `T` ago has already been discharged:
+    `LOOPEXIT<n>` past a loop cut, `EXIT<n>` before a `SetState` that leaves a state invariant's
+    state or stops/fails the process of a process invariant. `AnnTranslator.translateExit` builds
+    it, keeping what enables the check: an implication's antecedent, the other disjunct, a
+    quantifier's range, the trigger of an enclosing `on`/`during` and `during`'s interrupt,
+    `stable`'s young window, and the scope (process in the state / running). Conjuncts without a
+    `within`, a negated `within`, and one read at another point (`previously`, `once`, ...) owe
+    nothing. The exit point is the state just before the move — mid-cycle, not a boundary — and
+    counts as a point where the condition (or the interrupt) may be seen, so "switch it off,
+    then leave" discharges the window. `PathEnumerator` tracks which state each process is known
+    to be in along a path and skips moves known to start outside the scale; a move another
+    process makes before the moved one's turn is not known, and the condition carries the scope
+    as its antecedent. Covered by `WithinExitsGenerationTest` against
+    `programs-new/withinExits.rcs`, and by the exit tests in `AnnTranslatorTest`.
 
   Every path through a loop body is seeded with what the iteration may assume — that `st0` is a
   boundary of the run, the invariant up to it, and the loop condition — so a condition derived inside
@@ -234,6 +267,59 @@ exactly one place, at the very end.
   pipeline's unpruned behaviour, and `StaticAnalysisMeasurementTest` against its pruned behaviour.
   Those numbers are recorded in the tests; the old pipeline that produced them has been removed, so
   they cannot be regenerated - see the history if the detail is ever needed.
+- **SMT discharge** (mainOverview.tex, "SMT preparation" and "VCG modification"). Three parts:
+  - *The theory* — `src/main/resources/ReflexTheory/ReflexBase.smt2` transcribes `ReflexBase.thy`:
+    `state`, `val` and access paths are datatypes, names are strings, `nat` is `Int` with truncated
+    subtraction and HOL's `div`/`mod` (`x div 0 = 0`), bit operations are uninterpreted. Structs and
+    arrays go through an uninterpreted sort `Agg` with read-over-write axioms, since cvc5 refuses a
+    datatype nested through arrays. Every recursive function is given by its `primrec` equations, one
+    per constructor, each triggered only by the function applied to that constructor: with
+    `define-fun-rec` cvc5 unfolds a function on a state it does not know the shape of, again and again,
+    and even a ground base case timed out. The whole embedding agrees with Isabelle on everything
+    Isabelle can build, so every Isabelle model of a condition is a model here and **unsat is a proof
+    of the Isabelle lemma**; where SMT cannot say what Isabelle says, it says less.
+  - *The program* — `smt/SmtProgram` translates `ltime`, `constants`, `inv`, the loop invariants and
+    the extra invariants from the same `Term`s the Isabelle theories are printed from. Each conjunct of
+    `inv` is a definition of its own (`inv_0`, `inv_1`, ...). `SOME` becomes a Skolem function of the
+    bound variables it mentions, with the choice axiom; a choice inside a definition takes the
+    definition's parameters. Sorts HOL would infer are read off the terms (`SmtRenderer.boundSort`), and
+    a nat-sorted bound variable is ranged over `>= 0`, without which a hypothesis would claim something
+    of the negative integers. A foreign-language annotation (`Term.Raw`) leaves its condition
+    UNTRANSLATED rather than guessed at.
+  - *The solving* — `smt/SmtDischarger` splits what a condition shows at its top-level conjunctions -
+    for a cycle, at the conjuncts of `inv` - and asks about each part on its own, as `intro conjI`
+    does: all at once the solver must refute an eleven-way disjunction of quantified negations and
+    times out on what each part closes in a second. Each part goes through the lemma layers of the
+    paper in turn: definitions only; plus the *base* lemmas (`ReflexLemmas.smt2`, each one proved in
+    `ReflexLemmas.thy`, plus `ltime_mult`); plus enumerative instantiation. The *advanced* layer - the
+    annotations and extra invariants - is what the condition already assumes. Unsat proves the part;
+    sat refutes the condition (FAILS, model in the report); unknown everywhere leaves it OPEN, and its
+    last query is kept as `smt/<name>.smt2`. `SmtReport.txt` lists every condition.
+  - *What it cannot do yet* - find counterexamples. With quantified axioms cvc5 answers unknown
+    rather than sat, `--mbqi` and `--finite-model-find` included, so a false condition comes out OPEN,
+    not FAILS. `SmtDischargeTest` checks the other direction, which is the one that matters: a
+    requirement broken at the start is never proved. Bit operations and shifts prove nothing.
+- **Temporal operators as predicates** (`-t explicit`). `src/main/resources/ReflexTheory/
+  ReflexTemporal.thy` defines every Reflex-AL operator once - `Previously`, `Next`, `Once`, `During`,
+  `On`, `Cooldown`, `Within`, `WithinSince`, `PrevState`, `PastState`, and `Always` for the invariant
+  wrap - each definition word for word the quantified rule `AnnTranslator` writes out otherwise, so
+  the two styles state the same lemma. A `scale` argument (`Env`, or `Loop t0`) carries what the
+  quantified form takes from the translator's context: which states are boundaries and where
+  history begins; timed operators take the unit a boundary counts for (the clock, or 1 in a loop).
+  A condition an operator reads is a `Term.Lambda` - of the state it is read at, and of the
+  window's start too for what `during`/`on`/`within` read inside a window. The theory proves *step
+  lemmas*: `Always_step`, `Previously_Env_step`, `PrevState_Env_step`, `Once_Env_step`,
+  `Cooldown_Env_step`, `During_Env_step` - how an operator at the end of a cycle is made of the same
+  operator where it began. Every output folder carries the theory and the program theory imports
+  it, so both styles build in Isabelle.
+  - In SMT (`ReflexTemporal.smt2`, `ReflexTemporalLemmas.smt2`) a lambda is first order: a value of
+    `Pred1`/`Pred2`, made by a function of the bound variables it captures, applied through
+    `holds1`/`holds2` and defined by an axiom. Each operator is declared and defined by an axiom
+    triggered on the operator applied; the step lemmas join the base layer.
+  - What it buys: the solver carries an invariant across a cycle by one rewrite instead of
+    instantiating the quantifiers it stands for. On handDryer 1 of 6 conditions prove quantified,
+    5 of 6 explicit; `SmtDischargeTest` pins this, and that breaking R1 is still not proved.
+    `smt-temporal-comparison.md` has the measurement over every annotated program.
 - **Generation must stay deterministic.** It was not: maps keyed by graph nodes without `hashCode`
   iterated in identity-hash order, so the same input produced different VC sets on different runs. Prefer
   insertion-ordered collections and explicit sorts anywhere output depends on order.

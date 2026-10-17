@@ -67,6 +67,16 @@ public sealed interface Term {
     }
 
     /**
+     * {@code \<lambda> v1 v2. body}: a condition handed to a temporal operator as a function of
+     * the states it is read at - see ReflexTemporal.thy.
+     */
+    record Lambda(List<String> variables, Term body) implements Term {
+        public Lambda {
+            variables = List.copyOf(variables);
+        }
+    }
+
+    /**
      * {@code let v = value in body}: names a term once so the body can refer to it several
      * times - the state a transition was taken from, in an extra invariant.
      */
@@ -134,6 +144,9 @@ public sealed interface Term {
         }
         if (term instanceof Choice choice) {
             return new Choice(choice.variable(), substitute(choice.body(), hole, replacement));
+        }
+        if (term instanceof Lambda lambda) {
+            return new Lambda(lambda.variables(), substitute(lambda.body(), hole, replacement));
         }
         if (term instanceof Let let) {
             return new Let(let.variable(), substitute(let.value(), hole, replacement),

@@ -68,14 +68,24 @@ VC61	@auto
 #   is not provable. This is what forces the per-loop toLoop/toLoopP pair the specification
 #   asks for and ReflexBase.thy lacks - see CLAUDE.md, "Not done yet".
 #
-# VC0 VC1 VC8 VC9 VC11 VC12 VC20 VC21 VC23 VC24 VC42 VC43 VC58 - the cycle conditions. Each
+# VC0 - the base case, which holds: at the first boundary every invariant reading history
+#   is satisfied by the start, and cvc5 (-p) closes it. Listed with the cycles below until
+#   2026-10-12.
+#
+# VC1 VC8 VC9 VC11 VC12 VC20 VC21 VC23 VC24 VC42 VC43 VC58 - the cycle conditions. Each
 #   must show all of inv, which conjoins invariants palletStation does not implement:
 #   nothing stops the belts on jam, and nothing bounds the time spent in packing. One false
 #   conjunct sinks the whole condition. The machinery underneath is sound - VC8 restricted
 #   to the conjuncts the program does establish proves with @auto, induction across the
 #   cycle boundary included.
 #
-# ASSERT3 ASSERT6 ASSERT19 ASSERT22 ASSERT32 ASSERT40 ASSERT41 ASSERT55 ASSERT57
+# ASSERT3 ASSERT32 ASSERT40 - true, and closed by cvc5 (-p), but by neither recorded proof.
+#   ASSERT3 follows from the program invariant !(beltLeft && beltRight) at st0, the one
+#   boundary scope(prev) can pick; ASSERT32 from the first loop's invariant at its exit
+#   state; ASSERT40 from both loop invariants and the second loop's frame, which keeps
+#   toLeft. Listed below until 2026-10-12 as false, which they are not.
+#
+# ASSERT6 ASSERT19 ASSERT22 ASSERT41 ASSERT55 ASSERT57
 # ASSUME4 ASSUME13 ASSUME25 - annotations that state more than their path establishes: an
 #   assume over a free input the environment supplies, a claim about an earlier cycle that
 #   inv does not record, or (ASSERT6) next(...), which asks about a boundary the path has

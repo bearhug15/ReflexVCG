@@ -4,9 +4,12 @@ import org.apache.commons.cli.CommandLine;
 import org.apache.commons.cli.CommandLineParser;
 import org.apache.commons.cli.DefaultParser;
 import org.apache.commons.cli.HelpFormatter;
+import org.apache.commons.cli.Option;
 import org.apache.commons.cli.Options;
 import org.apache.commons.cli.ParseException;
 import su.nsk.iae.reflex.inv.Selection;
+import su.nsk.iae.reflex.smt.SmtDischarger;
+import su.nsk.iae.reflex.smt.SmtSolver;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,6 +39,23 @@ public final class Main {
                         + "static-analysis claims, values unchanged since entry) or low (adds "
                         + "transition conditions and values copied on entry). Kinds can also be "
                         + "named, comma-separated, e.g. -x high,timer_bounds. none turns them off.");
+        Option smt = new Option("p", "prove", true,
+                "Try every condition with an SMT solver first, and issue for Isabelle only those it "
+                        + "does not prove. The value is the solver (cvc5); give it as - to find one: "
+                        + "CVC5 in the environment, cvc5 on the PATH, or Isabelle's own under ISABELLE_HOME.");
+        smt.setOptionalArg(true);
+        options.addOption(smt);
+        options.addOption(null, "smt-timeout", true,
+                "Time limit for one solver call - one part of a condition at one stage - in ms (default 10000).");
+        options.addOption(null, "smt-vc-timeout", true,
+                "Most time the solver may spend on one condition, every part and stage together, in ms "
+                        + "(default: no limit beyond --smt-timeout per call).");
+        options.addOption(null, "smt-threads", true, "How many conditions the solver works on at once.");
+        options.addOption(null, "keep-proved", false, "Still write the conditions the solver proved.");
+        options.addOption("t", "temporal", true,
+                "How temporal operators in annotations are written: quantified (the default) - out "
+                        + "as quantifiers over states - or explicit, as applications of the operators "
+                        + "ReflexTemporal.thy defines.");
         options.addOption("h", "help", false, "Show this help.");
 
         CommandLineParser commandLineParser = new DefaultParser();
@@ -95,12 +115,45 @@ public final class Main {
                 System.out.println("Wrote the program graph to " + destination);
             }
 
+            if (commandLine.hasOption("t")) {
+                String style = commandLine.getOptionValue("t");
+                generator.setTemporalStyle(switch (style.toLowerCase()) {
+                    case "quantified" -> su.nsk.iae.reflex.ann.AnnTranslator.TemporalStyle.QUANTIFIED;
+                    case "explicit" -> su.nsk.iae.reflex.ann.AnnTranslator.TemporalStyle.EXPLICIT;
+                    default -> throw new IllegalArgumentException("-t takes quantified or explicit, not " + style);
+                });
+            }
+
+            if (commandLine.hasOption("p")) {
+                String given = commandLine.getOptionValue("p");
+                SmtSolver solver = SmtSolver.locate("-".equals(given) ? null : given).orElseThrow(
+                        () -> new IllegalArgumentException("No cvc5 found; give its path to -p, or set CVC5"));
+                generator.setSmtSolver(solver);
+                if (commandLine.hasOption("smt-timeout")) {
+                    generator.setSmtTimeoutMillis(Long.parseLong(commandLine.getOptionValue("smt-timeout")));
+                }
+                if (commandLine.hasOption("smt-vc-timeout")) {
+                    generator.setSmtConditionBudgetMillis(Long.parseLong(commandLine.getOptionValue("smt-vc-timeout")));
+                }
+                if (commandLine.hasOption("smt-threads")) {
+                    generator.setSmtThreads(Integer.parseInt(commandLine.getOptionValue("smt-threads")));
+                }
+                generator.setKeepProved(commandLine.hasOption("keep-proved"));
+                System.out.println("Proving with " + solver.getExecutable());
+            }
+
             int generated = generator.generate(destination);
             if (!generator.getExtraInvariantDiagnostics().isEmpty()) {
                 System.out.println("Extra invariants:");
                 generator.getExtraInvariantDiagnostics().forEach(d -> System.out.println("  " + d));
             }
             System.out.println("Wrote " + generated + " verification conditions to " + destination);
+            if (!generator.getSmtOutcomes().isEmpty()) {
+                java.util.Map<SmtDischarger.Status, Long> counts = new java.util.EnumMap<>(SmtDischarger.Status.class);
+                generator.getSmtOutcomes().forEach(o -> counts.merge(o.status(), 1L, Long::sum));
+                System.out.println("SMT: " + counts + " - see SmtReport.txt"
+                        + (commandLine.hasOption("keep-proved") ? "" : "; proved conditions are not written"));
+            }
         } catch (IllegalArgumentException | IllegalStateException e) {
             System.err.println(e.getMessage());
             System.exit(1);
@@ -109,7 +162,7 @@ public final class Main {
 
     private static void usage(Options options) {
         new HelpFormatter().printHelp(
-                "ReflexVCG -s <program.rcs> [-o <dir>] [-g] [-a true|false] [-x high|mid|low|<kind>,...]",
+                "ReflexVCG -s <program.rcs> [-o <dir>] [-g] [-a true|false] [-x high|mid|low|<kind>,...] [-p [cvc5]]",
                 "Generates Isabelle/HOL verification conditions for a Reflex program.",
                 options, "");
     }

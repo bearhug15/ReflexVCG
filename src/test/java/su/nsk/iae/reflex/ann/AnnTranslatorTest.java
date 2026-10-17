@@ -381,6 +381,172 @@ class AnnTranslatorTest {
         assertFalse(rendered.contains("substate t0"), rendered);
     }
 
+    // ------------------------------------------------- temporal operators as predicates
+
+    /** An assert translated with its temporal operators applied, as ReflexTemporal.thy names them. */
+    private String explicit(String declarations, String body) {
+        Annotation annotation = annotationOn(declarations, "//[assert: " + body + "]");
+        AnnTranslator translator = new AnnTranslator(100, AnnTranslator.TemporalStyle.EXPLICIT);
+        translator.register(annotation);
+        return renderer.render(translator.translateAt(annotation, STATE, STATE));
+    }
+
+    /** previously reads its condition as a function of the boundary it is read at. */
+    @Test
+    void previouslyIsAppliedToItsConditionAsAFunction() {
+        String rendered = explicit("  bool a;\n", "previously(a)");
+        assertEquals("(Previously Env (\\<lambda> sa1. (theBool (getVarVal sa1 ''#a'' []))) s)", rendered);
+    }
+
+    /**
+     * during opens a window: the trigger is read at one state, the interrupt and the body at
+     * two - the window's start and their own - since timer measures from the start.
+     */
+    @Test
+    void duringHandsItsInterruptAndBodyTheWindowStart() {
+        String rendered = explicit("  bool alarm;\n  bool clear;\n  bool siren;\n",
+                "during(alarm, clear, timer(500) ==> siren)");
+        assertTrue(rendered.startsWith("(During Env emptyState (\\<lambda> sa1."), rendered);
+        assertTrue(rendered.contains("(\\<lambda> sa2 sa3. (theBool (getVarVal sa3 ''#clear'' [])))"), rendered);
+        assertTrue(rendered.contains("((toEnvNum sa4 sa5) * 100) \\<ge> 500"), rendered);
+    }
+
+    /** within with a trigger, and cooldown, carry the clock as their unit of time. */
+    @Test
+    void theTimedOperatorsCarryTheirUnit() {
+        assertTrue(explicit("  bool alarm;\n  bool siren;\n", "within(alarm, 500, siren)")
+                .startsWith("(WithinSince Env 100 emptyState"));
+        assertTrue(explicit("  bool a;\n", "cooldown(a, 500)").startsWith("(Cooldown Env 100 emptyState"));
+    }
+
+    /** In a loop the scale is the run from its entry, and a boundary counts one iteration. */
+    @Test
+    void aLoopInvariantIsReadOnTheLoopsScale() {
+        Annotation annotation = annotationOn("  bool a;\n", "//[invariant: once(a)]");
+        AnnTranslator translator = new AnnTranslator(100, AnnTranslator.TemporalStyle.EXPLICIT);
+        String rendered = renderer.render(translator.translateLoopInvariant(
+                annotation, new Term.Var("t0"), STATE));
+        assertTrue(rendered.startsWith("(Once (Loop t0) (\\<lambda>"), rendered);
+    }
+
+    /** The invariant wrap is an operator too: the scope and the body as conditions. */
+    @Test
+    void anInvariantIsWrappedByAlways() {
+        Annotation annotation = annotationOn("  bool safe;\n", "//[invariant: safe]");
+        AnnTranslator translator = new AnnTranslator(100, AnnTranslator.TemporalStyle.EXPLICIT);
+        String rendered = renderer.render(translator.translateInvariant(
+                annotation, STATE, AnnTranslator.Scale.PSTATE, "Proc", "s"));
+        assertTrue(rendered.startsWith("(Always (\\<lambda> sa"), rendered);
+        assertTrue(rendered.contains("((getPstate sa"), rendered);
+        assertTrue(rendered.endsWith(" s)"), rendered);
+    }
+
+    /** What is not temporal is written as it always was. */
+    @Test
+    void explicitStyleLeavesTheRestAlone() {
+        assertEquals(translate("  int32 x;\n", "x > 0"), explicit("  int32 x;\n", "x > 0"));
+    }
+
+    // ------------------------------------------------------- what within owes at an exit
+
+    /** The exit form of a state invariant, stated at {@code s} where the state is left. */
+    private String exitOf(String declarations, String body) {
+        Annotation annotation = annotationOn(declarations, "//[invariant: " + body + "]");
+        AnnTranslator translator = new AnnTranslator(100);
+        translator.register(annotation);
+        Term owed = translator.translateExit(
+                annotation, STATE, AnnTranslator.Scale.PSTATE, "Proc", "s", null);
+        return owed == null ? null : renderer.render(owed);
+    }
+
+    /**
+     * Where the scale ends, every window opened less than t ago must already have seen
+     * the condition - the exit point itself counting as a place it may be seen - and the
+     * obligation is owed only while the process was in the state.
+     */
+    @Test
+    void withinOwesEveryYoungWindowDischargedAtTheExit() {
+        String rendered = exitOf("  bool alarm;\n  bool siren;\n", "within(alarm, 500, siren)");
+        assertTrue(rendered.startsWith("(((getPstate s ''Proc'') = ''s'') \\<longrightarrow>"), rendered);
+        assertTrue(rendered.contains("(theBool (getVarVal sa0 ''#alarm'' []))"), rendered);
+        assertTrue(rendered.contains("((toEnvNum sa0 s) * 100) < 500"), rendered);
+        assertTrue(rendered.contains("(\\<exists> sa1."), rendered);
+        assertTrue(rendered.contains("(sa1 = s)"), rendered);
+        assertTrue(rendered.contains("(theBool (getVarVal sa1 ''#siren'' []))"), rendered);
+        // Older windows need nothing: the invariant forced the condition once time was up.
+        assertFalse(rendered.contains("\\<ge> 500"), rendered);
+    }
+
+    /** What enables the check is kept: the antecedent, read at the exit. */
+    @Test
+    void anImplicationKeepsItsAntecedentAsTheConditionOfWhatIsOwed() {
+        String rendered = exitOf("  bool armed;\n  bool alarm;\n  bool siren;\n",
+                "armed ==> within(alarm, 500, siren)");
+        assertTrue(rendered.contains("((theBool (getVarVal s ''#armed'' [])) \\<longrightarrow> (\\<forall> sa0."),
+                rendered);
+    }
+
+    /** A disjunct owing nothing is what spares the other, so it stays as written. */
+    @Test
+    void aDisjunctionKeepsTheSideThatSparesTheOther() {
+        String rendered = exitOf("  bool off;\n  bool alarm;\n  bool siren;\n",
+                "off || within(alarm, 500, siren)");
+        assertTrue(rendered.contains("(theBool (getVarVal s ''#off'' [])) \\<or>"), rendered);
+    }
+
+    /** A conjunct owing nothing is no condition on the rest and drops out. */
+    @Test
+    void aConjunctOwingNothingDropsOut() {
+        String rendered = exitOf("  bool safe;\n  bool alarm;\n  bool siren;\n",
+                "safe && within(alarm, 500, siren)");
+        assertFalse(rendered.contains("''#safe''"), rendered);
+    }
+
+    /** The trigger of an enclosing on opens the window the nested within measures from. */
+    @Test
+    void aNestedWithinOwesFromTheWindowItsTriggerOpened() {
+        String rendered = exitOf("  bool alarm;\n  bool siren;\n", "on(alarm, within(500, siren))");
+        assertTrue(rendered.contains("(theBool (getVarVal sa0 ''#alarm'' []))"), rendered);
+        assertTrue(rendered.contains("((toEnvNum sa0 s) * 100) < 500) \\<longrightarrow> (\\<exists> sa1."),
+                rendered);
+        assertTrue(rendered.contains("(substate sa0 sa1)"), rendered);
+    }
+
+    /** A window during's interrupt has closed owes nothing; the interrupt is kept. */
+    @Test
+    void duringKeepsItsInterruptAsAConditionOfWhatIsOwed() {
+        String rendered = exitOf("  bool alarm;\n  bool clear;\n  bool siren;\n",
+                "during(alarm, clear, within(500, siren))");
+        assertTrue(rendered.contains("''#clear''"), rendered);
+        assertTrue(rendered.contains("(\\<not> (theBool (getVarVal sa2 ''#clear'' [])))"), rendered);
+        // The interrupt seen at the exit itself closes the window too.
+        assertTrue(rendered.contains("(sa2 = s)"), rendered);
+    }
+
+    /** Nothing is owed by an invariant without a within, nor by one it does not assert. */
+    @Test
+    void onlyAWithinTheInvariantAssertsIsOwed() {
+        String declarations = "  bool a;\n  bool alarm;\n  bool siren;\n";
+        assertEquals(null, exitOf(declarations, "a"));
+        assertEquals(null, exitOf(declarations, "!within(alarm, 500, siren)"));
+        assertEquals(null, exitOf(declarations, "within(alarm, 500, siren) ==> a"));
+        assertEquals(null, exitOf(declarations, "previously(within(alarm, 500, siren))"));
+    }
+
+    /** At a loop's end the run is what is measured: iterations, from where it began. */
+    @Test
+    void aLoopInvariantOwesInIterationsFromTheEntry() {
+        Annotation annotation = annotationOn("  bool alarm;\n  bool siren;\n",
+                "//[invariant: within(alarm, 3, siren)]");
+        AnnTranslator translator = new AnnTranslator(100);
+        String rendered = renderer.render(translator.translateExit(annotation, STATE,
+                AnnTranslator.Scale.FOR, null, null, new Term.Var("t0")));
+        assertTrue(rendered.contains("(substate t0 sa0)"), rendered);
+        assertTrue(rendered.contains("(toEnvNum sa0 s) < 3"), rendered);
+        assertFalse(rendered.contains("* 100"), rendered);
+        assertFalse(rendered.contains("getPstate"), rendered);
+    }
+
     /**
      * An invariant of next(true) asks for a boundary beyond the last one. It is caught
      * here rather than left to fail at the prover, where it would look like a property

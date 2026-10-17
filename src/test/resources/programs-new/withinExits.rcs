@@ -1,0 +1,68 @@
+// What a within owes where its scale ends (TranslationModification.tex): a fixture with
+// every way out of a scale whose invariant holds one.
+//
+// Alarm's process invariant is left when Alarm stops - from outside, by Guard before
+// Alarm's own turn, where the path cannot say which state Alarm is in, and by Alarm
+// itself. Its ringing state's invariant is left on those stops and on the move back to
+// quiet, but not on the move from ringing to ringing. Its quiet state's invariant holds no
+// within and owes nothing anywhere. Counter's loop invariant is left where the loop ends.
+program WithinExits {
+	clock 100;
+
+	import IO {
+		register inp
+		register out
+	}
+
+	node N { clock 100; }
+
+	bool alarm as (read = inp, bit = 0);
+	bool kill as (read = inp, bit = 1);
+	bool done as (read = inp, bit = 2);
+	bool armed as (read = inp, bit = 3);
+	bool siren as (read = out, write = out, bit = 0);
+	bool lamp as (read = out, write = out, bit = 1);
+	int32 i;
+
+	process Guard :: node N {
+		state watching {
+			if (kill) {
+				stop Alarm;
+			}
+		}
+	}
+
+	//[invariant: within(alarm, T#1s, siren)]
+	process Alarm :: node N {
+		//[invariant: !siren]
+		state quiet {
+			if (alarm) {
+				siren = true;
+				set next state;
+			}
+		}
+
+		//[invariant: armed ==> on(alarm, within(T#500ms, lamp))]
+		state ringing {
+			lamp = true;
+			if (done) {
+				siren = false;
+				set state quiet;
+			} else if (alarm) {
+				set state ringing;
+			} else if (kill) {
+				stop;
+			}
+		}
+	}
+
+	process Counter :: node N {
+		state counting {
+			i = 0;
+			//[invariant: within(alarm, 3, lamp)]
+			for (; i < 4; i = i + 1) {
+				lamp = true;
+			}
+		}
+	}
+}
