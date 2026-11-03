@@ -25,6 +25,39 @@ public abstract class CfgNode {
 
     private final List<CfgNode> successors = new ArrayList<>();
     private Attributes attributes = Attributes.EMPTY;
+    private String id;
+    private String decision;
+    private int line;
+
+    /**
+     * Where the node comes from in the program, as a path of names from the process down -
+     * {@code P:Pump/S:idle/IF:3fa2b1=T/AS:out_0}. It names the construct by what it is, not
+     * by where it sits in the text, so an edit elsewhere leaves it as it was. Null for the
+     * joins and ends that carry nothing.
+     */
+    public String getId() {
+        return id;
+    }
+
+    /**
+     * What choosing this node says, where it is one of several successors - {@code S:idle},
+     * {@code IF:3fa2b1=T}, {@code TO=F}. The labels a path chooses make up the key of the
+     * conditions it produces; siblings never share one.
+     */
+    public String getDecision() {
+        return decision;
+    }
+
+    /** The source line the node comes from, or 0. */
+    public int getLine() {
+        return line;
+    }
+
+    public void setOrigin(String id, String decision, int line) {
+        this.id = id;
+        this.decision = decision;
+        this.line = line;
+    }
 
     public List<CfgNode> getSuccessors() {
         return successors;

@@ -99,8 +99,9 @@ class PalletStationGenerationTest {
         assertEquals(7, ofKind("LOOPDECREASE").size());
 
         String loops = files.get("LoopInvariants.thy");
-        for (int i = 0; i < 5; i++) {
-            assertTrue(loops.contains("definition loopInv" + i + " ::"), loops);
+        // Named by process, state, and place among that state's loops.
+        for (String loop : List.of("scanning_0", "sorting_0", "sorting_1", "packing_0", "packing_1")) {
+            assertTrue(loops.contains("definition loopInv_Palletiser_" + loop + " ::"), loops);
         }
     }
 
@@ -109,26 +110,26 @@ class PalletStationGenerationTest {
     /** The bound is stated once per loop, from the invariant and the condition alone. */
     @Test
     void theVariantBoundReadsNothingOfTheBody() {
-        String bound = theOne(noted("stays at or above zero, loopInv1"), "bound for loopInv1");
+        String bound = theOne(noted("stays at or above zero, loopInv_Palletiser_sorting_0"), "bound for loopInv_Palletiser_sorting_0");
         assertTrue(bound.contains("st0_boundary:"), bound);
         assertTrue(bound.contains("loop_invariant:"), bound);
         assertTrue(bound.contains("st0_condition_0:"), bound);
         // The branch inside the body is not a hypothesis of the bound.
         assertFalse(bound.contains("st0_condition_1:"), bound);
         assertFalse(bound.contains("st1:"), bound);
-        assertTrue(bound.contains("shows \"(((theInt (getVarVal st0 ''#BAY_COUNT'' [])) "
+        assertTrue(bound.contains("lemma condition: \"(((theInt (getVarVal st0 ''#BAY_COUNT'' [])) "
                 + "- (theInt (getVarVal st0 ''#i'' []))) \\<ge> 0)\""), bound);
     }
 
     /** The decrease compares the measure where the iteration started with where it ended. */
     @Test
     void theVariantDecreaseSpansTheIteration() {
-        List<String> decreases = noted("loop variant decreases, loopInv1");
+        List<String> decreases = noted("loop variant decreases, loopInv_Palletiser_sorting_0");
         assertEquals(2, decreases.size(), "one per path through the body");
         for (String decrease : decreases) {
             // Each path carries its own branch guard, and ends in a state of its own.
             assertTrue(decrease.contains("st0_condition_1:"), decrease);
-            assertTrue(decrease.contains("shows \"(((theInt (getVarVal st0 ''#BAY_COUNT'' [])) "
+            assertTrue(decrease.contains("lemma condition: \"(((theInt (getVarVal st0 ''#BAY_COUNT'' [])) "
                     + "- (theInt (getVarVal st0 ''#i'' []))) > ((theInt (getVarVal (toEnv st"),
                     decrease);
         }
@@ -142,16 +143,16 @@ class PalletStationGenerationTest {
      */
     @Test
     void aNestedLoopKnowsTheEnclosingInvariant() {
-        String entry = theOne(noted("loop invariant on entry, loopInv4"), "inner loop entry");
+        String entry = theOne(noted("loop invariant on entry, loopInv_Palletiser_packing_1"), "inner loop entry");
         assertTrue(entry.contains("loop_invariant:"), entry);
-        assertTrue(entry.contains("(loopInv3 t0 sa"), entry);
+        assertTrue(entry.contains("(loopInv_Palletiser_packing_0 t0 sa"), entry);
         assertTrue(entry.contains("st0_condition_0:\"((theInt (getVarVal st0 ''#r'' [])) < "), entry);
-        assertTrue(entry.contains("shows \"(loopInv4 st1 st1)\""), entry);
+        assertTrue(entry.contains("lemma condition: \"(loopInv_Palletiser_packing_1 st1 st1)\""), entry);
 
         // The outer step sees the inner loop as opaque: only its invariant and its exit.
-        String outerStep = theOne(noted("loop invariant preserved, loopInv3"), "outer loop step");
+        String outerStep = theOne(noted("loop invariant preserved, loopInv_Palletiser_packing_0"), "outer loop step");
         assertTrue(outerStep.contains("st2:\"toEnvP st2 \\<and> substate st1 st2\""), outerStep);
-        assertTrue(outerStep.contains("(loopInv4 st1 sa"), outerStep);
+        assertTrue(outerStep.contains("(loopInv_Palletiser_packing_1 st1 sa"), outerStep);
         assertTrue(outerStep.contains("st2_condition_1:\"(\\<not> ((theInt (getVarVal st2 ''#c'' []))"),
                 outerStep);
     }

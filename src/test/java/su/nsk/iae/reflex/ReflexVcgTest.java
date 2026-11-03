@@ -33,14 +33,14 @@ class ReflexVcgTest {
         // VC0 is the base case: it starts from emptyState and assumes no invariant.
         String base = Files.readString(output.resolve("ifTest_VC0.thy"));
         assertTrue(base.contains("st0=emptyState"), base);
-        assertFalse(base.contains("base_inv"), base);
+        assertFalse(base.contains("base_constants"), base);
 
         // The rest are inductive steps over one cycle.
         String condition = Files.readString(output.resolve("ifTest_VC1.thy"));
         assertTrue(condition.startsWith("theory ifTest_VC1"), condition);
         assertTrue(condition.contains("imports ifTestTheory LoopInvariants Requirements"), condition);
-        assertTrue(condition.contains("base_inv:\"inv(st0)\""), condition);
-        assertTrue(condition.contains("shows \"inv(st_final)\""), condition);
+        assertTrue(condition.contains("base_constants:\"constants st0\""), condition);
+        assertTrue(condition.contains("lemma condition: \"inv(st_final)\""), condition);
         // Values go through ReflexBase's single-constructor state, not the old typed one.
         assertTrue(condition.contains("getVarVal"), condition);
         assertTrue(condition.contains("setVarVal"), condition);
@@ -127,8 +127,8 @@ class ReflexVcgTest {
 
         String loops = Files.readString(output.resolve("LoopInvariants.thy"));
         assertTrue(loops.contains(
-                "consts loopInv0 :: \"state \\<Rightarrow> state \\<Rightarrow> bool\""), loops);
-        assertFalse(loops.contains("definition loopInv0"),
+                "consts loopInv_Proc_s_0 :: \"state \\<Rightarrow> state \\<Rightarrow> bool\""), loops);
+        assertFalse(loops.contains("definition loopInv_Proc_s_0"),
                 "nothing said what this loop preserves, so nothing should define it");
 
         assertTrue(anyNamed(output, "LOOPENTRY"),
@@ -144,7 +144,7 @@ class ReflexVcgTest {
 
         String loops = Files.readString(output.resolve("LoopInvariants.thy"));
         assertTrue(loops.contains(
-                "definition loopInv0 :: \"state \\<Rightarrow> state \\<Rightarrow> bool\" where"),
+                "definition loopInv_Summing_summing_0 :: \"state \\<Rightarrow> state \\<Rightarrow> bool\" where"),
                 loops);
         assertTrue(loops.contains("(theInt (getVarVal s ''#total'' []))"), loops);
         assertFalse(loops.contains("consts"), loops);
@@ -152,7 +152,7 @@ class ReflexVcgTest {
         // The conditions name it rather than repeating the formula. Both states are the
         // one the loop is entered at: the run has reached no further.
         String entry = Files.readString(output.resolve("LoopSum_LOOPENTRY2.thy"));
-        assertTrue(entry.contains("shows \"(loopInv0 st2 st2)\""), entry);
+        assertTrue(entry.contains("lemma condition: \"(loopInv_Summing_summing_0 st2 st2)\""), entry);
         // `total >= i` is what the invariant says; only the loop theory should spell it.
         assertFalse(entry.contains("\\<ge>"),
                 "the formula belongs in the loop theory, not in the condition:\n" + entry);

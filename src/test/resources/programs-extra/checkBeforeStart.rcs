@@ -1,0 +1,25 @@
+// A status check made before the process it checks is first started.
+//
+// Starter checks Q, then starts it. Q is started in the first cycle before its turn, so
+// Q.startS is false, and nothing stops Q, so Q.reachS is false: rule 4.1.2 says Q is never
+// found stopped at its turn. But at Starter's check in the first cycle Q has not been started
+// yet and is stopped, as every process but the first is when the program begins. The
+// analysis once seeded the statuses a process may have when a cycle begins with rule 4.1's
+// facts, and so discarded the one path the first cycle takes.
+program CheckBeforeStart {
+	clock 100;
+	node N { clock 100; }
+	int32 i;
+	process Starter :: node N {
+		state begin {
+			if (process Q in state stop) { i = 1; }
+			start Q;
+			stop;
+		}
+	}
+	process Q :: node N {
+		state run {
+			;
+		}
+	}
+}

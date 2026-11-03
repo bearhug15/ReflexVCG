@@ -180,18 +180,18 @@ class NewPipelineEndToEndTest {
         assertTrue(cfg.unsupportedNodes().isEmpty(),
                 "a loop without an invariant is generated, not reported");
         assertEquals(1, cfg.getLoopInvariants().size());
-        assertEquals("loopInv0", cfg.getLoopInvariants().get(0).name());
+        assertEquals("loopInv_Proc_s_0", cfg.getLoopInvariants().get(0).name());
 
         IsabelleRenderer renderer = new IsabelleRenderer();
         List<String> lemmas = new ArrayList<>();
         new PathEnumerator(cfg).enumerate().forEach(c -> lemmas.add(renderer.renderLemma(c)));
 
-        assertTrue(lemmas.stream().anyMatch(l -> l.contains("shows \"(loopInv0 ")),
+        assertTrue(lemmas.stream().anyMatch(l -> l.contains("shows \"(loopInv_Proc_s_0 ")),
                 "the invariant should hold on entry:\n" + String.join("\n---\n", lemmas));
         assertTrue(lemmas.stream().anyMatch(l -> l.contains("loop_invariant:")),
                 "an iteration should be shown to preserve it");
         assertTrue(lemmas.stream().anyMatch(l -> l.contains("_invariant:\"(\\<forall>")
-                        && l.contains("(loopInv0 ")),
+                        && l.contains("(loopInv_Proc_s_0 ")),
                 "the path past the loop should assume it at every boundary of the run");
     }
 

@@ -167,13 +167,15 @@ public final class StaticAnalysis {
 
     /**
      * The statuses a process may have when a cycle begins - section 4.1. Every process may be
-     * running; it may be stopped only if something can stop it or it may begin stopped, and
-     * failed only if something can fail it.
+     * running; it may be stopped if something can stop it or it is not the first process,
+     * since every other process is stopped when the program begins; failed only if something
+     * can fail it. Not {@code startS}: that is about the process's turn in the first cycle,
+     * and a process started before its turn is still stopped before the start.
      */
     public Set<Status> atCycleStart(String process) {
         ProcessFacts.Facts of = facts.of(process);
         Set<Status> statuses = EnumSet.of(Status.ACTIVE);
-        if (of.reachS() || of.startS()) {
+        if (of.reachS() || !isFirstProcess(process)) {
             statuses.add(Status.STOP);
         }
         if (of.reachE()) {
@@ -273,6 +275,10 @@ public final class StaticAnalysis {
         return first == null ? null : first.getName();
     }
 
+    private boolean isFirstProcess(String process) {
+        List<IrProcess> processes = program.getProcesses();
+        return !processes.isEmpty() && processes.get(0).getName().equals(process);
+    }
     private static String qualify(String process, String state) {
         return process + "::" + state;
     }

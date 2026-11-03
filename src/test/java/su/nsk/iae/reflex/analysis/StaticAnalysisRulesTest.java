@@ -77,6 +77,19 @@ class StaticAnalysisRulesTest {
         kept(program, asserts("W", Term.Activity.ACTIVE));
     }
 
+    /**
+     * 4.1 look-alike: W is never found stopped at its turn, but a check made in the first cycle
+     * before W is started finds it stopped. {@code startS} speaks of the turn only.
+     */
+    @Test
+    void r41_keepsACheckMadeBeforeTheProcessIsStarted() {
+        IrProgram program = program(
+                "process Ctl :: node N { state init { if (process W in state stop) { a = true; }"
+                        + " start W; stop; } }",
+                "process W :: node N { state w { a = false; } }");
+        kept(program, asserts("W", Term.Activity.STOP));
+    }
+
     // ================================================================== 4.2 timer reset
 
     /** 4.2: the process reset its own timer this cycle, so its timeout cannot have elapsed. */

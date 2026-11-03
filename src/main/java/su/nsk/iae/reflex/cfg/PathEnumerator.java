@@ -48,6 +48,12 @@ public final class PathEnumerator {
     private final AnnTranslator annotations;
     private final List<VcStatement> preamble;
     private final List<ScaleInvariant> scaleInvariants;
+    /**
+     * Where the paths enumerated here are: empty for the cycle, {@code IN:<loop id>} for a
+     * loop body. It begins the decisions of every key, so a condition inside a body is never
+     * taken for one of the cycle's.
+     */
+    private final String scope;
     /** Whether an invariant owes anything at an exit, which does not depend on the exit. */
     private final Map<Annotation, Boolean> owesAtExit = new HashMap<>();
     private int emitted;
@@ -67,7 +73,7 @@ public final class PathEnumerator {
      * @param annotations translates the annotations met along a path; null ignores them
      */
     public PathEnumerator(Cfg cfg, StaticAnalysis analysis, AnnTranslator annotations) {
-        this(cfg, analysis, annotations, List.of(), List.of());
+        this(cfg, analysis, annotations, List.of(), List.of(), "");
     }
 
     /**
@@ -76,7 +82,7 @@ public final class PathEnumerator {
      */
     public PathEnumerator(Cfg cfg, StaticAnalysis analysis, AnnTranslator annotations,
                           List<ScaleInvariant> scaleInvariants) {
-        this(cfg, analysis, annotations, List.of(), scaleInvariants);
+        this(cfg, analysis, annotations, List.of(), scaleInvariants, "");
     }
 
     /**
@@ -95,12 +101,14 @@ public final class PathEnumerator {
      *                 the body knows what the iteration knew
      */
     private PathEnumerator(Cfg cfg, StaticAnalysis analysis, AnnTranslator annotations,
-                           List<VcStatement> preamble, List<ScaleInvariant> scaleInvariants) {
+                           List<VcStatement> preamble, List<ScaleInvariant> scaleInvariants,
+                           String scope) {
         this.cfg = cfg;
         this.analysis = analysis;
         this.annotations = annotations;
         this.preamble = List.copyOf(preamble);
         this.scaleInvariants = List.copyOf(scaleInvariants);
+        this.scope = scope;
     }
 
     /** How many times a subtree was abandoned because the path became impossible. */
@@ -161,6 +169,8 @@ public final class PathEnumerator {
     private static final class Builder {
         private final VerificationCondition main = new VerificationCondition();
         private final List<VerificationCondition> derived = new ArrayList<>();
+        /** The decisions the path has taken so far: which successor it chose at each branch. */
+        private final List<String> decisions = new ArrayList<>();
         /** Every state named so far, in order, so a read pinned to an earlier one resolves. */
         private final List<String> states = new ArrayList<>(List.of("st0"));
         private int stateIndex;
@@ -177,6 +187,18 @@ public final class PathEnumerator {
             String name = "st" + (++stateIndex);
             states.add(name);
             return name;
+        }
+
+        /**
+         * The key of a condition stated here: what it is, what it belongs to, and the
+         * decisions that led to it - {@code ASSERT@P:Pump/S:idle/AS:x/@assert:1a2b3c|S:idle}.
+         */
+        String key(String kind, String owner) {
+            return kind + (owner == null ? "" : "@" + owner) + "|" + String.join("/", decisions);
+        }
+
+        void add(VcStatement statement, CfgNode node) {
+            main.add(statement, origin(node));
         }
 
         /**
@@ -280,15 +302,24 @@ public final class PathEnumerator {
     /** Converts one path into the conditions describing it. */
     private List<VerificationCondition> build(List<CfgNode> path) {
         Builder builder = new Builder();
+        if (!scope.isEmpty()) {
+            builder.decisions.add(scope);
+        }
         builder.main.add(new VcStatement.Invariant(builder.current));
         preamble.forEach(builder.main::add);
 
+        CfgNode previous = null;
         for (CfgNode node : path) {
+            if (previous != null && previous.getSuccessors().size() > 1) {
+                builder.decisions.add(decisionOf(previous, node));
+            }
             step(builder, node);
+            previous = node;
         }
 
         builder.main.add(new VcStatement.Final(IsabelleRenderer.FINAL_STATE, builder.current));
         builder.main.setFinalState(IsabelleRenderer.FINAL_STATE);
+        builder.main.setKey(builder.key("VC", null));
 
         List<VerificationCondition> conditions = new ArrayList<>();
         conditions.add(builder.main);
@@ -296,43 +327,62 @@ public final class PathEnumerator {
         return conditions;
     }
 
+    /**
+     * What taking {@code chosen} out of {@code branch} says. The graph labels every
+     * alternative it builds; one it does not - the way out of an empty switch - is named by
+     * its position, which is all that tells it from its siblings.
+     */
+    private static String decisionOf(CfgNode branch, CfgNode chosen) {
+        return chosen.getDecision() != null
+                ? chosen.getDecision()
+                : "#" + branch.getSuccessors().indexOf(chosen);
+    }
+
+    /** Where a statement comes from, for explaining what changed: the node's id and line. */
+    private static String origin(CfgNode node) {
+        if (node.getId() == null) {
+            return null;
+        }
+        return node.getLine() > 0 ? node.getId() + " (line " + node.getLine() + ")" : node.getId();
+    }
+
     private void step(Builder builder, CfgNode node) {
         if (node instanceof CfgNode.InState inState) {
-            builder.main.add(new VcStatement.ProcessInState(
-                    builder.current, inState.getProcess(), inState.getState()));
+            builder.add(new VcStatement.ProcessInState(
+                    builder.current, inState.getProcess(), inState.getState()), node);
             builder.known.put(inState.getProcess(), inState.getState());
         } else if (node instanceof CfgNode.Guard guard) {
-            builder.main.add(new VcStatement.Condition(
-                    builder.current, builder.resolve(guard.getCondition())));
+            builder.add(new VcStatement.Condition(
+                    builder.current, builder.resolve(guard.getCondition())), node);
         } else if (node instanceof CfgNode.TimeoutGuard timeout) {
-            builder.main.add(new VcStatement.TimeoutCheck(builder.current, timeout.getProcess(),
-                    timeout.getDuration(), timeout.isExceeded()));
+            builder.add(new VcStatement.TimeoutCheck(builder.current, timeout.getProcess(),
+                    timeout.getDuration(), timeout.isExceeded()), node);
         } else if (node instanceof CfgNode.Assign assign) {
             // Resolved before the write, since the value is read in the state before it.
             IrExpr value = builder.resolve(assign.getValue());
             IrExpr.VarRef into = (IrExpr.VarRef) builder.resolve(assign.getTarget());
             String target = builder.next();
-            builder.main.add(new VcStatement.Assign(target, builder.current, into, value));
+            builder.add(new VcStatement.Assign(target, builder.current, into, value), node);
             builder.current = target;
         } else if (node instanceof CfgNode.InputChoice input) {
             String target = builder.next();
-            builder.main.add(new VcStatement.InputChoice(
-                    target, builder.current, input.getVariable(), input.getType()));
+            builder.add(new VcStatement.InputChoice(
+                    target, builder.current, input.getVariable(), input.getType()), node);
             builder.current = target;
         } else if (node instanceof CfgNode.SetState setState) {
             scaleExits(builder, setState);
             builder.known.put(setState.getProcess(), setState.getState());
             String target = builder.next();
-            builder.main.add(new VcStatement.SetProcessState(
-                    target, builder.current, setState.getProcess(), setState.getState()));
+            builder.add(new VcStatement.SetProcessState(
+                    target, builder.current, setState.getProcess(), setState.getState()), node);
             builder.current = target;
         } else if (node instanceof CfgNode.ResetTimer reset) {
             String target = builder.next();
-            builder.main.add(new VcStatement.ResetTimer(target, builder.current, reset.getProcess()));
+            builder.add(new VcStatement.ResetTimer(target, builder.current, reset.getProcess()), node);
             builder.current = target;
         } else if (node instanceof CfgNode.ToEnv) {
             String target = builder.next();
-            builder.main.add(new VcStatement.ToEnv(target, builder.current));
+            builder.add(new VcStatement.ToEnv(target, builder.current), node);
             builder.current = target;
         } else if (node instanceof CfgNode.Check check) {
             annotationCheck(builder, check);
@@ -365,11 +415,12 @@ public final class PathEnumerator {
         obligation.setFinalState(builder.current);
         obligation.setNote(annotation.getKind().name().toLowerCase()
                 + " at line " + annotation.getLine() + ": " + annotation.getText());
+        obligation.setKey(builder.key(annotation.getKind().name(), check.getId()));
         builder.derived.add(obligation);
 
         if (annotation.getKind() == Annotation.Kind.ASSUME) {
-            builder.main.add(new VcStatement.Assumption(
-                    builder.current + "_assume_" + builder.checks++, formula));
+            builder.add(new VcStatement.Assumption(
+                    builder.current + "_assume_" + builder.checks++, formula), check);
         }
     }
 
@@ -400,6 +451,7 @@ public final class PathEnumerator {
         entry.setConclusion(translator.loopInvariantAt(name, preLoop, preLoop));
         entry.setFinalState(builder.current);
         entry.setNote("loop invariant on entry, " + describe(cut));
+        entry.setKey(builder.key("LOOPENTRY", cut.getId()));
         builder.derived.add(entry);
 
         // One iteration preserves it.
@@ -407,16 +459,16 @@ public final class PathEnumerator {
 
         // Past the loop.
         su.nsk.iae.reflex.term.Term after = new su.nsk.iae.reflex.term.Term.Var(afterLoop);
-        builder.main.add(new VcStatement.OpaqueState(afterLoop, builder.current));
-        builder.main.add(new VcStatement.Assumption(afterLoop + "_invariant",
-                translator.loopInvariantUpTo(name, preLoop, after)));
+        builder.add(new VcStatement.OpaqueState(afterLoop, builder.current), cut);
+        builder.add(new VcStatement.Assumption(afterLoop + "_invariant",
+                translator.loopInvariantUpTo(name, preLoop, after)), cut);
         su.nsk.iae.reflex.term.Term frame = frameOf(cut.getFrame(), preLoop, after);
         if (frame != null) {
-            builder.main.add(new VcStatement.Assumption(afterLoop + "_frame", frame));
+            builder.add(new VcStatement.Assumption(afterLoop + "_frame", frame), cut);
         }
         builder.current = afterLoop;
         if (cut.getCondition() != null) {
-            builder.main.add(new VcStatement.Condition(builder.current, negated(cut.getCondition())));
+            builder.add(new VcStatement.Condition(builder.current, negated(cut.getCondition())), cut);
         }
         // A process the body may move is no longer known to be where it was.
         builder.known.keySet().retainAll(cut.getFrame().processes());
@@ -444,6 +496,7 @@ public final class PathEnumerator {
         exit.setFinalState(builder.current);
         exit.setNote("nothing of the loop invariant pending when the loop ends, "
                 + describe(cut) + ": " + cut.getInvariant().getText());
+        exit.setKey(builder.key("LOOPEXIT", cut.getId()));
         builder.derived.add(exit);
     }
 
@@ -459,6 +512,10 @@ public final class PathEnumerator {
      * its condition, and holds trivially if the process was elsewhere.
      */
     private void scaleExits(Builder builder, CfgNode.SetState move) {
+        scaleExits(builder, move, move);
+    }
+
+    private void scaleExits(Builder builder, CfgNode.SetState move, CfgNode node) {
         if (annotations == null || scaleInvariants.isEmpty()) {
             return;
         }
@@ -482,6 +539,9 @@ public final class PathEnumerator {
                     + (invariant.pstate() != null ? ", leaving " + invariant.pstate() : "")
                     + ", invariant at line " + invariant.annotation().getLine() + ": "
                     + invariant.annotation().getText());
+            exit.setKey(builder.key("EXIT", node.getId() + "/" + invariant.process()
+                    + (invariant.pstate() != null ? "." + invariant.pstate() : "")
+                    + ":" + CfgBuilder.h6(invariant.annotation().getText())));
             builder.derived.add(exit);
         }
     }
@@ -582,7 +642,8 @@ public final class PathEnumerator {
 
         Cfg bodyGraph = new Cfg(cut.getBodyEntry(), null, cfg.getProgram());
         // No pruning inside the body: the analysis reasons about whole cycles.
-        new PathEnumerator(bodyGraph, null, annotations, loopHypotheses(cut, name), scaleInvariants)
+        String inBody = "IN:" + cut.getId();
+        new PathEnumerator(bodyGraph, null, annotations, loopHypotheses(cut, name), scaleInvariants, inBody)
                 .forEach(bodyPath -> {
             if (bodyPath.getKind() != VerificationCondition.Kind.MAIN) {
                 // An annotation or a nested loop inside the body keeps its own obligation,
@@ -595,6 +656,7 @@ public final class PathEnumerator {
 
             VerificationCondition preserved = withoutGlobalInvariant(bodyPath);
             preserved.setKind(VerificationCondition.Kind.LOOP_PRESERVED);
+            preserved.setKey("LOOPSTEP" + bodyPath.getKey().substring(bodyPath.getKey().indexOf('|')));
             preserved.setNote("loop invariant preserved, " + describe(cut));
             preserved.setConclusion(translator().loopInvariantUpTo(name, entry, afterIteration));
             preserved.setFinalState(bodyPath.getFinalState());
@@ -616,12 +678,16 @@ public final class PathEnumerator {
     private static VerificationCondition withoutGlobalInvariant(VerificationCondition condition) {
         VerificationCondition copy = new VerificationCondition();
         copy.setKind(condition.getKind());
+        copy.setKey(condition.getKey());
         copy.setNote(condition.getNote());
         copy.setConclusion(condition.getConclusion());
         copy.setFinalState(condition.getFinalState());
-        condition.getStatements().stream()
-                .filter(statement -> !(statement instanceof VcStatement.Invariant))
-                .forEach(copy::add);
+        for (int i = 0; i < condition.getStatements().size(); i++) {
+            VcStatement statement = condition.getStatements().get(i);
+            if (!(statement instanceof VcStatement.Invariant)) {
+                copy.add(statement, condition.getOrigins().get(i));
+            }
+        }
         return copy;
     }
 
@@ -639,6 +705,7 @@ public final class PathEnumerator {
 
         VerificationCondition bounded = new VerificationCondition();
         bounded.setKind(VerificationCondition.Kind.LOOP_VARIANT_BOUND);
+        bounded.setKey("LOOPBOUND|IN:" + cut.getId());
         bounded.setNote("loop variant stays at or above zero, " + describe(cut));
         loopHypotheses(cut, name).forEach(bounded::add);
         bounded.setConclusion(new su.nsk.iae.reflex.term.Term.Infix("\\<ge>",
@@ -683,6 +750,7 @@ public final class PathEnumerator {
 
         VerificationCondition decreases = step.copy();
         decreases.setKind(VerificationCondition.Kind.LOOP_VARIANT_DECREASE);
+        decreases.setKey("LOOPDECREASE" + step.getKey().substring(step.getKey().indexOf('|')));
         decreases.setNote("loop variant decreases, " + describe(cut));
         decreases.setConclusion(new su.nsk.iae.reflex.term.Term.Infix(">",
                 annotations.translateAt(cut.getVariant(), bodyStart, bodyStart),

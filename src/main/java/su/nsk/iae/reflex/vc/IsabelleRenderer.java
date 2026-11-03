@@ -65,6 +65,133 @@ public final class IsabelleRenderer {
     }
 
     /**
+     * One part of what a condition shows, proved by a lemma of its own: its name, the
+     * lemma's name, and the goal.
+     */
+    public record Part(String name, String lemma, String goal) {
+    }
+
+    /**
+     * A condition as its file holds it: the hypotheses stated once, in a context, and what
+     * it shows split into parts, each a lemma with a proof of its own.
+     *
+     * @param context     the context and its assumptions, from {@code context} to its
+     *                    {@code begin} and the facts and check that follow
+     * @param combination the lemma stating the whole conclusion from the parts, with its
+     *                    proof; null when the condition has a single part, whose lemma is
+     *                    then the condition itself
+     */
+    public record Structured(String note, String context, List<Part> parts, String combination) {
+    }
+
+    /**
+     * Renders a condition for its file. The global invariant at the start becomes one
+     * hypothesis per conjunct, {@code base_req_0: "req_0 st0"}, and a conclusion that is a
+     * conjunction - the invariant at the end, or an annotation's conjuncts - one lemma per
+     * conjunct. A proof then speaks only of the requirements it uses, and a change to
+     * another leaves it as it was.
+     *
+     * <p>The assumptions are stated once, in a context fixing every name the condition
+     * speaks of. A name left unfixed would be read inside its own assumption as universally
+     * quantified, which makes that assumption say something else entirely - false, for a
+     * state equation - so the file checks that none is, and fails to build otherwise.
+     *
+     * @param invariantParts the conjuncts of {@code inv}, by name, in order
+     */
+    public Structured renderStructured(VerificationCondition condition, List<String> invariantParts) {
+        conditionCounter = 0;
+        List<String> labels = new ArrayList<>();
+        List<String> texts = new ArrayList<>();
+        java.util.Map<String, Integer> seenLabels = new java.util.HashMap<>();
+        java.util.function.BiConsumer<String, String> assume = (label, text) -> {
+            int before = seenLabels.merge(label, 1, Integer::sum) - 1;
+            labels.add(before == 0 ? label : label + "_" + (before + 1));
+            texts.add(text);
+        };
+        java.util.Set<String> inputs = new java.util.LinkedHashSet<>();
+        for (VcStatement statement : condition.getStatements()) {
+            if (statement instanceof VcStatement.Invariant s) {
+                for (String part : invariantParts) {
+                    assume.accept("base_" + part, part + " " + s.state());
+                }
+                assume.accept(s.state() + "_boundary", "toEnvP " + s.state());
+                continue;
+            }
+            if (statement instanceof VcStatement.InputChoice s) {
+                inputs.add(s.variable());
+            }
+            String rendered = renderStatement(statement);
+            int colon = rendered.indexOf(":\"");
+            assume.accept(rendered.substring(0, colon), rendered.substring(colon + 2, rendered.length() - 1));
+        }
+
+        List<Part> parts = new ArrayList<>();
+        String combination = null;
+        String finalState = condition.getFinalState();
+        if (condition.getConclusion() == null) {
+            for (String part : invariantParts) {
+                parts.add(new Part(part, "part_" + part, part + " " + finalState));
+            }
+        } else {
+            List<su.nsk.iae.reflex.term.Term> conjuncts = new ArrayList<>();
+            conjuncts(condition.getConclusion(), conjuncts);
+            if (conjuncts.size() == 1) {
+                parts.add(new Part("condition", "condition", terms.render(condition.getConclusion())));
+            } else {
+                for (int i = 0; i < conjuncts.size(); i++) {
+                    parts.add(new Part("c" + i, "part_c" + i, terms.render(conjuncts.get(i))));
+                }
+            }
+        }
+        if (parts.size() > 1 || condition.getConclusion() == null) {
+            String facts = String.join(" ", parts.stream().map(Part::lemma).toList());
+            combination = "lemma condition: \"" + renderConclusion(condition) + "\"\n"
+                    + (condition.getConclusion() == null ? "  unfolding inv_def\n" : "")
+                    + "  using " + facts + "\n"
+                    + "  by ((intro conjI; assumption) | blast)";
+        }
+
+        java.util.Set<String> fixed = new java.util.LinkedHashSet<>();
+        java.util.regex.Pattern names = java.util.regex.Pattern.compile("\\b(st\\d+|st_final|t0)\\b");
+        List<String> spoken = new ArrayList<>(texts);
+        parts.forEach(part -> spoken.add(part.goal()));
+        for (String text : spoken) {
+            java.util.regex.Matcher matcher = names.matcher(text);
+            while (matcher.find()) {
+                fixed.add(matcher.group(1));
+            }
+        }
+        fixed.add(finalState);
+        fixed.addAll(inputs);
+
+        StringBuilder context = new StringBuilder("context\nfixes ").append(String.join(" ", fixed)).append('\n');
+        for (int i = 0; i < labels.size(); i++) {
+            context.append(i == 0 ? "assumes " : "\tand ").append(labels.get(i)).append(":\"")
+                    .append(texts.get(i)).append("\"\n");
+        }
+        context.append("begin\n\n")
+                .append("lemmas assms = ").append(String.join(" ", labels)).append("\n\n")
+                .append("(* Every name the condition speaks of is fixed: one that is not would be read as\n")
+                .append("   quantified inside its own assumption, which would then say something else. *)\n")
+                .append("ML_val \\<open>\n")
+                .append("  if exists (fn th => Term.exists_subterm (fn t => Term.is_Var t orelse\n")
+                .append("      (case t of Const (\"Pure.all\", _) => true | _ => false)) (Thm.prop_of th)) @{thms assms}\n")
+                .append("  then error \"an assumption of the condition has a name the context does not fix\"\n")
+                .append("  else ()\n")
+                .append("\\<close>");
+        return new Structured(condition.getNote(), context.toString(), parts, combination);
+    }
+
+    private static void conjuncts(su.nsk.iae.reflex.term.Term term, List<su.nsk.iae.reflex.term.Term> parts) {
+        if (term instanceof su.nsk.iae.reflex.term.Term.Infix infix && infix.operator().equals("\\<and>")) {
+            conjuncts(infix.left(), parts);
+            conjuncts(infix.right(), parts);
+        } else {
+            parts.add(term);
+        }
+    }
+
+    /**
      * What the condition shows: an annotation's formula where it has one, and otherwise
      * the invariant at the final state.
      */

@@ -159,7 +159,7 @@ class SmtDischargeTest {
         SmtDischarger.Outcome base = outcomes.stream()
                 .filter(o -> o.name().endsWith("_VC0")).findFirst().orElseThrow();
         assertNotEquals(SmtDischarger.Status.PROVED, base.status(), base.detail());
-        assertTrue(base.detail().contains("inv_1"), "the broken conjunct is the one left open: " + base.detail());
+        assertTrue(base.detail().contains("req_0"), "the broken conjunct, the program's first requirement, is the one left open: " + base.detail());
         assertTrue(Files.exists(output.resolve("smt").resolve(base.name() + ".smt2")),
                 "the open query is kept to be run again");
     }

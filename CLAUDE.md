@@ -43,6 +43,14 @@ java -jar target/ReflexVCG-1.0-jar-with-dependencies.jar -s program.rcs [-o outD
   `--keep-proved` (write proved conditions too, each with a comment naming the solver, stage and
   time, and keep each part's query as `smt/<name>.part<k>.smt2`) — see **SMT discharge** below
   and `smt-to-isabelle.md` on turning a solver's proof into an Isabelle one
+- `--store [path]` generate incrementally: the solver's answers and each run's conditions are kept
+  in an H2 store (`<out>/store.mv.db` by default) and a query answered before is not asked again;
+  `--mode verify-incremental`, `--smt-cores`, `--smt-slice`, `--retry-unknown`, `--names stable`,
+  `--explain <condition>`, `--gc N`, `--import-proofs <file>`, `--replay [s]`, `--check [s]` — see **Incremental
+  verification** below and `incremental.md`
+- `--recheck [s]` generate nothing: after proving by hand, check the conditions already printed in
+  the output directory - only the parts whose status line does not say proved - and update every
+  status line; refuses a folder that is not what the program generates
 - `-t quantified|explicit` how temporal operators in annotations are written: out as quantifiers
   over states (default), or applied as the operators of `ReflexTemporal.thy` — see **Temporal
   operators as predicates** below
@@ -187,8 +195,9 @@ exactly one place, at the very end.
   against `programs-new/palletStation.rcs`, which carries every kind *and* every operator across a
   state with no loop, one loop, two loops in a row, and a loop inside a loop.
 - **Loop invariants live in `LoopInvariants.thy`, one per loop.** Every loop gets a name —
-  `loopInv0`, `loopInv1`, in the order the loops are met — and a condition states the invariant by
-  that name (`shows "(loopInv0 st2 st2)"`) rather than carrying the formula, the same separation the
+  `loopInv_<process>_<state>_<k>`, the k-th loop met in that state, so a loop added elsewhere renames
+  none — and a condition states the invariant by
+  that name (`shows "(loopInv_Summing_summing_0 st2 st2)"`) rather than carrying the formula, the same separation the
   global invariant gets in `Requirements.thy`. Every condition imports it. Two states, not one: the
   first is where the loop was entered, which tells one run of the loop from the next time the same
   loop runs and bounds how far back an operator inside the invariant may read — see **Scale** below.
@@ -237,6 +246,9 @@ exactly one place, at the very end.
     - is conjoined into `inv`, so every condition assumes and proves it and no file is added; `mid`
     and `low` go into `extraInv`, assumed where tagged with a state the path passes, proved by an
     `EXTRA<n>` per cycle and the base case, numbered on their own so nothing else is renamed.
+    An `EXTRA<n>` assumes every member of `extraInv` as a hypothesis of its own, named after it,
+    so an unsat core says which ones a proof needed (`--smt-cores` lists them in `SmtCores.txt`,
+    and `SmtReport.txt` counts them per invariant).
     `-x none` reproduces the output from before extra invariants. High is settled first and alone,
     so it never rests on something outside `inv`.
   - *Container* (`ExtraInvariants`): every invariant, annotation ones included, tagged `kind`,
@@ -280,7 +292,11 @@ exactly one place, at the very end.
     of the Isabelle lemma**; where SMT cannot say what Isabelle says, it says less.
   - *The program* — `smt/SmtProgram` translates `ltime`, `constants`, `inv`, the loop invariants and
     the extra invariants from the same `Term`s the Isabelle theories are printed from. Each conjunct of
-    `inv` is a definition of its own (`inv_0`, `inv_1`, ...). `SOME` becomes a Skolem function of the
+    `inv` is a definition of its own, named as in Isabelle (`constants`, `req_0`, `req_Pump_idle_0`,
+    `extra_states_Pump`), and `inv` at the start is asserted one conjunct at a time. The functions a
+    definition introduces are named after it (`req_0_lambda0`) and bound states are renumbered within
+    each command, so an edit to one requirement leaves the text of every query not reaching it as it
+    was. `SOME` becomes a Skolem function of the
     bound variables it mentions, with the choice axiom; a choice inside a definition takes the
     definition's parameters. Sorts HOL would infer are read off the terms (`SmtRenderer.boundSort`), and
     a nat-sorted bound variable is ranged over `>= 0`, without which a hypothesis would claim something
@@ -346,10 +362,11 @@ exactly one place, at the very end.
   `tools/check-with-isabelle.sh` runs the check on a generated directory: a base session over `HOL`
   holding the three `Reflex*` theories, the program theory, `LoopInvariants` and `Requirements`, then
   one session per condition on top of it — a session each, so one hard goal cannot stall the rest,
-  and `timeout` bounds it. The default proof is `sorry`, which only type-checks. Two proofs close
+  and `timeout` bounds it. By default (`@infile`) it checks every condition whose file holds a
+  proof, with that proof; `sorry` type-checks them all. Two proofs close
   most conditions: `using assms by (simp add: setVarVal_def constants_def inv_def)` for the bounds,
   decreases and simple annotations, and the same with `auto`, `substate_refl` and the
-  `loopInv<n>_def`s for the entries and steps.
+  `loopInv_..._def`s for the entries and steps.
 
   `tools/palletStation.proofs` records which proof closes which of that program's conditions, and
   `--proofs <file>` replays them and fails on any that stopped working — a measurement turned into a
@@ -357,16 +374,86 @@ exactly one place, at the very end.
   also records why each of the other 26 does not, one of which — `LOOPSTEP47` — is a generator defect
   and the rest properties `palletStation` does not implement. Condition names carry the number they
   were written under, which shifts whenever the program does, so regenerate that file rather than
-  renumbering it.
+  renumbering it. Proofs are now kept in the condition files themselves (see **Incremental
+  verification**); `--import-proofs` moves a proofs file into them.
 
   `tools/export-case-study.sh` assembles a folder holding the program, everything generation writes
-  for it, a proof on every condition — the recorded one, or `sorry` and a comment where none is
-  recorded — and a `ROOT` that builds the lot as one session. `D:\Reflex-case-studies\palletStation`
+  for it, the proofs its condition files already hold or a proofs file supplies, and a `ROOT` that
+  builds the lot as one session. It generates into the folder as it is, never emptying it first,
+  since generation keeps the proofs there. `D:\Reflex-case-studies\palletStation`
   is that folder for this program; its README says the program is a fixture rather than a controller,
   which is why so many of its conditions are open.
 
   The generation tests write under `target/generated-vcs/<program>`, one directory each, which is
   where to look at what a change did to the output.
+
+- **Incremental verification** (`incremental.md`; spec `incremental-vcgen-spec.md`, adapted where
+  it assumed what the code does not do). Code in `incremental/`.
+  - *Keys and node ids.* `CfgBuilder` gives every node an id from what the construct is
+    (`P:Pump/S:idle/IF:3fa2b1=T/AS:out_0`) and every branch alternative a decision label
+    (`S:Pump.idle`, `IF:3fa2b1=T`, `TO=F`, `~w1`); `PathEnumerator` keys each condition by its kind,
+    what it belongs to and the decisions of its path. An assignment is no decision. The key is
+    identity only: correctness never rests on it.
+  - *Fingerprints.* The lemma's canonical text (comments out, `sa<n>` renumbered) and the definitions
+    it reaches, transitively, which `VcWriter` registers in `Definitions` as it writes them, plus the
+    fixed theories. A requirement edited changes the fingerprint of every condition stating `inv`
+    though no lemma text changes.
+  - *A condition file is split into parts.* Its hypotheses are stated once in a `context fixes ...
+    assumes ...` (`inv` at the start as `base_constants`, `base_req_0`, ...; `lemmas assms` names
+    them all, so `using assms` proofs still work), and each conjunct of what it shows - for a cycle,
+    each conjunct of `inv` - is a lemma `part_<name>` with its own proof between
+    `(* PROOF-BEGIN <part> *)` and `(* PROOF-END <part> *)`; a generated lemma `condition` puts them
+    together. One with a single conjunct has just `condition`. The parts are split exactly as
+    `SmtDischarger` splits its goals, in the same order. An `ML_val` check fails the build if an
+    assumption holds an unfixed name (it would be bound inside that assumption alone, false, and
+    prove anything). Requirements are `definition`s in `Requirements.thy`; `inv_defs` unfolds them all.
+  - *Proofs live in the condition files*, under a `(* GENERATED key=... keyhash=... fp=... *)` header
+    and a `(* DEFS name=hash ... *)` line (each definition reached, hashed with its own name blanked).
+    `ProofKeeper` reads every condition file before writing and decides per part: KEPT (same
+    fingerprint; or same key, and after `ProofRenaming` the same goal, old hypotheses a subset of the
+    new, and every definition the proof names - `X_def`, `inv_defs` - unchanged), MIGRATED (a file
+    from before keys holding the same lemma), STALE (the old proof in a comment beside `sorry`),
+    IMPORTED, NEW. `ProofRenaming` follows states, labels and definitions an edit renumbered. A file
+    holding a proof is never overwritten or removed without a copy in `archive/<run>/`; a file whose
+    content would not change is not written, and every write is atomic (temp file, then move).
+  - *Replay* (`--replay`, `ProofReplay` over `IsabelleRunner`) tries each STALE part by a ladder -
+    as written, renamed, with the goal's definitions added to its simp sets, standard tactics -
+    each candidate a copy of the file with every other part at `sorry`, accepted only as the gate
+    accepts a part, below. The base session is built *without* `quick_and_dirty`: with it the
+    datatype package skips its proofs and every fact carries an oracle.
+  - *The gate* (`--check`, `VerificationGate`): every part proved by the solver this run or by
+    Isabelle from its file, or the program is NOT VERIFIED and the CLI exits with 3. Kept, migrated
+    and imported proofs count for nothing until built. Also cross-checks generated conditions,
+    files and a case study's `ROOT`. Isabelle's findings are kept in the store (`kernel_result`)
+    under a hash of the file and every theory beneath it.
+  - *What Isabelle's answer is taken to mean.* A proof block can change how a later statement
+    reads (`notation`) or leave the context and add an axiom, without any `sorry` - both were
+    done in Isabelle 2025-2. So `IsabelleRunner` builds the file (`T`), the generator's own text
+    with every block at `sorry` (`T_E`) and a check importing both (`T_C`): a part counts when its
+    proposition is `aconv` to `T_E`'s, it has no oracle, `T` adds no axiom, and the session
+    finished with the check's report under a nonce of the build. A block that runs ML is never
+    built (`ProofBlockCheck`) - `T_C` inherits `T`'s ML - and a file edited outside its proof
+    blocks is not believed (`VcFile.skeleton`). `IsabelleCheckTest` (opt-in) pins it.
+  - *Status lines.* Every condition file carries `(* STATUS open fp=... file=... part=status ... *)`
+    after `begin` - `solver`, `isabelle`, `failed`, `unchecked`, `open` - and
+    `VerificationStatus.txt` lists every condition, solver-proved ones without a file included,
+    with the generation options (`ConditionStatus`, `Statuses`). A `solver` holds while `fp` is
+    the condition's, an `isabelle` while `file=` (the file without the line, and the theories
+    beneath) is unchanged. `--check` ignores them; `--recheck` (`Recheck`) regenerates into a
+    temporary folder with the recorded options, refuses (NOT CHECKED, writes nothing) a folder
+    that differs from it, keeps what the lines still vouch for, builds the other parts holding a
+    proof, and rewrites the lines. `RecheckTest` covers it with a stand-in prover.
+  - *The store* (H2) keys solver answers by the exact query; UNKNOWN is kept with the time it had.
+    `--smt-cores` finds a checked unsat core per proof - reported in `SmtCores.txt` even without a
+    store - and with a store keeps it and reuses it where the hypotheses it lists are unchanged; a
+    separate call, because asking cvc5 for cores in the proving query made it prove less. Cores are
+    looked up by an index leaving out every hypothesis that states `inv`'s conjuncts or an extra
+    invariant, so a change to those that a core did not name leaves it findable. `--smt-slice` generalises - never removes, which would be unsound for the history state -
+    the values of assignments outside a part's cone. Generation is always complete (it is seconds),
+    so the store loses no condition by construction.
+  - `IncrementalMutationTest` runs the spec's twelve mutations on the ReflexVCG3 programs
+    (`src/test/resources/programs-case`) and checks I5 and I7 on each; `FingerprintTest`,
+    `ProofKeeperTest`, `IncrementalRunTest` the rest.
 
 ## Not done yet
 

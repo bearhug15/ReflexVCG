@@ -43,6 +43,10 @@ public final class SmtProgram {
     public record ExtraInvariant(String name, Term formula) {
     }
 
+    /** An invariant written on the program, a process or a state: its name, and its formula over {@code s}. */
+    public record Requirement(String name, Term formula) {
+    }
+
     private static final String BASE = resource("ReflexTheory/ReflexBase.smt2");
     private static final String LEMMAS = resource("ReflexTheory/ReflexLemmas.smt2");
     private static final String TEMPORAL = resource("ReflexTheory/ReflexTemporal.smt2");
@@ -57,8 +61,23 @@ public final class SmtProgram {
     private final Map<String, String> axiomOwners;
     private final Map<String, Integer> predicates;
     private final int choicesUsed;
-    /** The conjuncts of {@code inv}, each a definition of its own, so a goal can be one of them. */
+    /**
+     * The conjuncts of {@code inv}, each a definition of its own under the name the Isabelle
+     * theories give it, so a goal can be one of them and keeps its name when another
+     * requirement is added.
+     */
     private final List<String> invariantParts = new ArrayList<>();
+    /** The extra invariants inv conjoins, then those making up the combined one, by their names. */
+    private final List<String> highExtraNames = new ArrayList<>();
+    private final List<String> selectedExtraNames = new ArrayList<>();
+    private final String combinedName;
+    /** For each extra invariant, how its symbol is found in a command: as a whole symbol. */
+    private final Map<String, java.util.regex.Pattern> extraMentions = new LinkedHashMap<>();
+    /**
+     * A hypothesis that only applies one of the program's invariant predicates to a state -
+     * a conjunct of inv, an extra invariant - which the core index leaves out.
+     */
+    private java.util.regex.Pattern invariantHypothesis;
 
     /**
      * @param globalInvariants the conjuncts of {@code inv} besides {@code constants}, over
@@ -67,7 +86,7 @@ public final class SmtProgram {
      * @param highExtras       the extra invariants {@code inv} also conjoins
      * @param selectedExtras   the mid and low ones, which make up {@code combinedName}
      */
-    public SmtProgram(IrProgram program, long clock, List<Term> globalInvariants,
+    public SmtProgram(IrProgram program, long clock, List<Requirement> globalInvariants,
                       List<LoopInvariant> loopInvariants, List<ExtraInvariant> highExtras,
                       List<ExtraInvariant> selectedExtras, String combinedName) {
         this(program, clock, globalInvariants, loopInvariants, highExtras, selectedExtras, combinedName, false);
@@ -78,7 +97,7 @@ public final class SmtProgram {
      *                 applied, so ReflexTemporal.smt2 - and in the base layer its step lemmas -
      *                 is part of every query
      */
-    public SmtProgram(IrProgram program, long clock, List<Term> globalInvariants,
+    public SmtProgram(IrProgram program, long clock, List<Requirement> globalInvariants,
                       List<LoopInvariant> loopInvariants, List<ExtraInvariant> highExtras,
                       List<ExtraInvariant> selectedExtras, String combinedName, boolean temporal) {
         this.clock = clock;
@@ -88,47 +107,170 @@ public final class SmtProgram {
         highExtras.forEach(extra -> predicates.put(extra.name(), 1));
         selectedExtras.forEach(extra -> predicates.put(extra.name(), 1));
         predicates.put(combinedName, 1);
+        this.combinedName = combinedName;
+        highExtras.forEach(extra -> highExtraNames.add(extra.name()));
+        selectedExtras.forEach(extra -> selectedExtraNames.add(extra.name()));
+        for (String name : allExtraNames()) {
+            extraMentions.put(name, mention(SmtRenderer.symbol(name)));
+        }
 
-        SmtRenderer renderer = new SmtRenderer(predicates, 0);
+        // One renderer per definition, so the functions a definition introduces - a choice, a
+        // lambda - are named after it and numbered within it: a requirement added renames
+        // nothing in the others, and the queries that do not reach it read as they did.
+        Renderers renderers = new Renderers(predicates);
         StringBuilder body = new StringBuilder();
-        body.append(constants(program, renderer));
+        body.append(constants(program, renderers.forDefinition("constants")));
         for (LoopInvariant loop : loopInvariants) {
-            body.append(loopInvariant(loop, renderer));
+            body.append(loopInvariant(loop, renderers.forDefinition(loop.name())));
         }
         List<ExtraInvariant> extras = new ArrayList<>(highExtras);
         extras.addAll(selectedExtras);
         for (ExtraInvariant extra : extras) {
             body.append("(define-fun ").append(SmtRenderer.symbol(extra.name())).append(" ((s State)) Bool ")
-                    .append(overState(renderer, extra.formula())).append(")\n");
+                    .append(overState(renderers.forDefinition(extra.name()), extra.formula())).append(")\n");
         }
         List<String> combined = new ArrayList<>();
         selectedExtras.forEach(extra -> combined.add("(" + SmtRenderer.symbol(extra.name()) + " s)"));
         body.append("(define-fun ").append(SmtRenderer.symbol(combinedName)).append(" ((s State)) Bool ")
                 .append(and(combined)).append(")\n");
 
-        List<String> conjuncts = new ArrayList<>();
-        conjuncts.add("(constants s)");
-        for (Term invariant : globalInvariants) {
-            conjuncts.add(overState(renderer, invariant));
-        }
-        highExtras.forEach(extra -> conjuncts.add("(" + SmtRenderer.symbol(extra.name()) + " s)"));
-        List<String> named = new ArrayList<>();
-        for (int i = 0; i < conjuncts.size(); i++) {
-            String part = "inv_" + i;
+        invariantParts.add("constants");
+        for (Requirement requirement : globalInvariants) {
+            String part = SmtRenderer.symbol(requirement.name());
+            body.append("(define-fun ").append(part).append(" ((s State)) Bool ")
+                    .append(overState(renderers.forDefinition(requirement.name()), requirement.formula())).append(")\n");
             invariantParts.add(part);
-            body.append("(define-fun ").append(part).append(" ((s State)) Bool ").append(conjuncts.get(i)).append(")\n");
+        }
+        highExtras.forEach(extra -> invariantParts.add(SmtRenderer.symbol(extra.name())));
+        List<String> named = new ArrayList<>();
+        for (String part : invariantParts) {
             named.add("(" + part + " s)");
         }
         body.append("(define-fun inv ((s State)) Bool ").append(and(named)).append(")\n");
+        List<String> predicatesStated = new ArrayList<>(invariantParts);
+        selectedExtras.forEach(extra -> predicatesStated.add(SmtRenderer.symbol(extra.name())));
+        predicatesStated.add(SmtRenderer.symbol(combinedName));
+        StringBuilder alternatives = new StringBuilder();
+        for (String predicate : predicatesStated) {
+            alternatives.append(alternatives.length() == 0 ? "" : "|").append(java.util.regex.Pattern.quote(predicate));
+        }
+        this.invariantHypothesis = java.util.regex.Pattern.compile(
+                "^\\(assert \\(! \\((?:" + alternatives + ") [^ ()]+\\) :named h_[A-Za-z0-9_]+\\)\\)$");
 
-        this.definitions = body.toString();
-        this.declarations = List.copyOf(renderer.declarations());
-        this.axioms = List.copyOf(renderer.axioms());
-        this.axiomOwners = Map.copyOf(renderer.axiomOwners());
-        this.choicesUsed = renderer.nextChoice();
+        this.definitions = canonicalLines(body.toString());
+        this.declarations = renderers.declarations();
+        this.axioms = new ArrayList<>();
+        Map<String, String> owners = new LinkedHashMap<>();
+        renderers.axiomOwners().forEach((axiom, owner) -> {
+            String canonical = canonicalLine(axiom);
+            axioms.add(canonical);
+            owners.put(canonical, owner);
+        });
+        this.axiomOwners = Map.copyOf(owners);
+        this.choicesUsed = 0;
         this.programLemmas = "; ltime counts the clock from zero: it is a nat, and ltime_mult of the program theory\n"
                 + "(assert (forall ((s State) (p String)) (! (and (>= (ltime s p) 0) (= (mod (ltime s p) "
                 + clock + ") 0)) :pattern ((ltime s p)))))\n";
+    }
+
+    /** Every extra invariant: those inv conjoins, then the mid and low ones. */
+    public List<String> allExtraNames() {
+        List<String> all = new ArrayList<>(highExtraNames);
+        all.addAll(selectedExtraNames);
+        return all;
+    }
+
+    /** Whether an extra invariant is conjoined into inv - a high one - rather than into the combined one. */
+    public boolean isInInv(String extra) {
+        return highExtraNames.contains(extra);
+    }
+
+    /** A symbol as a whole, not as part of a longer one. */
+    private static java.util.regex.Pattern mention(String symbol) {
+        return java.util.regex.Pattern.compile("(?<![A-Za-z0-9_.'|])" + java.util.regex.Pattern.quote(symbol)
+                + "(?![A-Za-z0-9_.'|])");
+    }
+
+    private static final java.util.regex.Pattern INV = mention("inv");
+
+    /**
+     * The extra invariants a text states: those it names, all the mid and low ones where it
+     * names the combined one, and all the high ones where it names inv whole.
+     */
+    private java.util.Set<String> extrasMentioned(String text) {
+        java.util.Set<String> named = new java.util.HashSet<>();
+        extraMentions.forEach((name, pattern) -> {
+            if (pattern.matcher(text).find()) {
+                named.add(name);
+            }
+        });
+        if (mention(SmtRenderer.symbol(combinedName)).matcher(text).find()) {
+            named.addAll(selectedExtraNames);
+        }
+        if (INV.matcher(text).find()) {
+            named.addAll(highExtraNames);
+        }
+        java.util.Set<String> ordered = new java.util.LinkedHashSet<>();
+        for (String name : allExtraNames()) {
+            if (named.contains(name)) {
+                ordered.add(name);
+            }
+        }
+        return ordered;
+    }
+
+    /**
+     * The renderers of the program's definitions, one each, and what they declare between
+     * them - a program function two definitions use is declared once.
+     */
+    private static final class Renderers {
+        private final Map<String, Integer> predicates;
+        private final List<SmtRenderer> all = new ArrayList<>();
+
+        Renderers(Map<String, Integer> predicates) {
+            this.predicates = predicates;
+        }
+
+        SmtRenderer forDefinition(String name) {
+            SmtRenderer renderer = new SmtRenderer(predicates, 0, name.replaceAll("[^A-Za-z0-9_]", "_") + "_");
+            all.add(renderer);
+            return renderer;
+        }
+
+        List<String> declarations() {
+            java.util.Set<String> declared = new java.util.LinkedHashSet<>();
+            all.forEach(renderer -> declared.addAll(renderer.declarations()));
+            return List.copyOf(declared);
+        }
+
+        /** Every axiom, in order, with the function it defines. */
+        Map<String, String> axiomOwners() {
+            Map<String, String> owners = new LinkedHashMap<>();
+            for (SmtRenderer renderer : all) {
+                for (String axiom : renderer.axioms()) {
+                    owners.putIfAbsent(axiom, renderer.axiomOwners().get(axiom));
+                }
+            }
+            return owners;
+        }
+    }
+
+    /**
+     * Each line of a text with the states the annotation translator binds renumbered from
+     * one. Those names come from a counter running across the whole program, and every one
+     * is bound within the command it is in, so renaming them changes nothing a solver reads
+     * but the text - which is what a query's hash is of.
+     */
+    private static String canonicalLines(String text) {
+        StringBuilder lines = new StringBuilder();
+        for (String line : text.split("\n", -1)) {
+            lines.append(canonicalLine(line)).append('\n');
+        }
+        return lines.substring(0, lines.length() - 1);
+    }
+
+    private static String canonicalLine(String line) {
+        return su.nsk.iae.reflex.incremental.Canonical.withCanonicalBoundNames(line);
     }
 
     /**
@@ -142,15 +284,25 @@ public final class SmtProgram {
      */
     public final class Prepared {
         private final String body;
+        /** The declarations and axioms of the condition's own names, ahead of its assertions. */
+        private final String preamble;
+        /** One named assertion per hypothesis, in order. */
+        private final List<String> commands;
         private final List<String> goals;
         private final List<String> labels;
         private final Context context;
+        /** The assignments among the commands, which slicing may generalise. */
+        private List<Write> writes = List.of();
 
-        private Prepared(String body, List<String> goals, List<String> labels) {
-            this.body = body;
+        private Prepared(String preamble, List<String> commands, List<String> goals, List<String> labels) {
+            StringBuilder body = new StringBuilder(preamble);
+            commands.forEach(command -> body.append(command).append('\n'));
+            this.body = body.toString();
+            this.preamble = preamble;
+            this.commands = commands;
             this.goals = goals;
             this.labels = labels;
-            this.context = context(body + String.join("\n", goals));
+            this.context = context(this.body + String.join("\n", goals));
         }
 
         public int goalCount() {
@@ -171,6 +323,29 @@ public final class SmtProgram {
             return labels.get(goal);
         }
 
+        /** The extra invariants the hypotheses of this condition state, every one of them. */
+        public List<String> extrasAssumed() {
+            return List.copyOf(extrasMentioned(String.join("\n", commands)));
+        }
+
+        /** The extra invariants the named hypotheses state - those of an unsat core, say. */
+        public List<String> extrasIn(List<String> hypotheses) {
+            java.util.Set<String> wanted = new java.util.HashSet<>(hypotheses);
+            StringBuilder stated = new StringBuilder();
+            for (String command : commands) {
+                java.util.regex.Matcher name = NAMED.matcher(command);
+                if (name.find() && wanted.contains(name.group(1))) {
+                    stated.append(command).append('\n');
+                }
+            }
+            return List.copyOf(extrasMentioned(stated.toString()));
+        }
+
+        /** The extra invariants a part's goal states: the one it is, for a conjunct of inv. */
+        public List<String> extrasInGoal(int goal) {
+            return List.copyOf(extrasMentioned(goals.get(goal)));
+        }
+
         /** The script asking whether a part can fail. Unsat means it holds. */
         public String script(Layer layer, int goal) {
             return prelude(layer, context) + body + "(assert (! (not " + goals.get(goal) + ") :named goal))\n"
@@ -178,6 +353,188 @@ public final class SmtProgram {
                     // Answered only when the check is sat: the counterexample.
                     + "(get-model)\n";
         }
+
+        /**
+         * The script of a part with every assignment outside the part's cone of influence
+         * generalised: the value written replaced by a fresh constant, about which nothing is
+         * known (section 4.5 of incremental-vcgen-spec.md, generalising rather than removing).
+         * Null when every assignment is in the cone.
+         *
+         * <p>Sound whatever the cone: the condition itself is the generalised one with each
+         * fresh constant taken to be the value written, so where the generalised one holds,
+         * the condition does. Removing the assignments instead would not be: the state is a
+         * history, and a write that changes no value read still changes the state it makes.
+         *
+         * <p>The cone is every variable the part's goal reads, every variable a hypothesis
+         * past the start reads, and, until nothing more is added, every variable read by an
+         * assignment to one of those - read anywhere, at any state, since the goal speaks of
+         * the history. The global invariant at the start is left out of it: it speaks of the
+         * state before any assignment, so no assignment bears on it. An edit to what such an
+         * assignment writes then leaves the part's query as it was.
+         */
+        public String slicedScript(Layer layer, int goal) {
+            java.util.Set<Integer> writeIndices = new java.util.HashSet<>();
+            writes.forEach(w -> writeIndices.add(w.index()));
+            StringBuilder seed = new StringBuilder(goals.get(goal)).append('\n');
+            for (int i = 0; i < commands.size(); i++) {
+                if (!writeIndices.contains(i) && !onlyAtStart(commands.get(i))) {
+                    seed.append(commands.get(i)).append('\n');
+                }
+            }
+            java.util.Set<String> cone = literals(seed + context(seed.toString()).text());
+            boolean grew = true;
+            while (grew) {
+                grew = false;
+                for (Write write : writes) {
+                    if (cone.contains(write.variable()) && cone.addAll(literals(write.value()
+                            + context(write.value()).text()))) {
+                        grew = true;
+                    }
+                }
+            }
+            List<String> sliced = new ArrayList<>(commands);
+            StringBuilder fresh = new StringBuilder();
+            for (Write write : writes) {
+                if (!cone.contains(write.variable())) {
+                    sliced.set(write.index(), write.generalized());
+                    fresh.append("(declare-const ").append(write.fresh()).append(" Val)\n");
+                }
+            }
+            if (fresh.length() == 0) {
+                return null;
+            }
+            StringBuilder body = new StringBuilder(preamble).append(fresh);
+            sliced.forEach(command -> body.append(command).append('\n'));
+            String goalAssertion = "(assert (! (not " + goals.get(goal) + ") :named goal))\n";
+            return prelude(layer, context(body + goalAssertion)) + body + goalAssertion
+                    + "(check-sat)\n(get-model)\n";
+        }
+
+        /**
+         * The script as it is sent when the hypotheses a proof used are wanted too: the same
+         * assertions, the solver asked to track them, and asked for them once unsat.
+         */
+        public String scriptWithCore(Layer layer, int goal) {
+            return withCore(script(layer, goal));
+        }
+
+        /**
+         * What identifies a part apart from the invariants it starts from: the goal, the
+         * condition's own declarations, and every hypothesis but those stating one of the
+         * program's invariants of a state - the conjuncts of {@code inv} at the start, the
+         * extra invariants assumed beside it. Changing a requirement, or which extra
+         * invariants there are, leaves it as it was, which is where an earlier proof that did
+         * not use them is looked for. The index only finds candidates: a core is reused only
+         * where its script is the kept one, byte for byte.
+         */
+        public String coreIndex(Layer layer, int goal) {
+            StringBuilder index = new StringBuilder(layer.name()).append('\n').append(goals.get(goal)).append('\n')
+                    .append(preamble);
+            for (String command : commands) {
+                if (!command.contains(":named h_base_inv_") && !invariantHypothesis.matcher(command).matches()) {
+                    index.append(command).append('\n');
+                }
+            }
+            return index.toString();
+        }
+
+        /**
+         * The script of a part with only the named hypotheses given - those an unsat core
+         * listed - and the definitions they reach. Null when the condition has no hypothesis of
+         * one of those names. Every assertion of it is one of {@link #script}'s, so where it
+         * is unsat, so is the whole.
+         */
+        public String coreScript(Layer layer, int goal, List<String> names) {
+            List<String> kept = new ArrayList<>();
+            java.util.Set<String> wanted = new java.util.HashSet<>(names);
+            for (String command : commands) {
+                java.util.regex.Matcher name = NAMED.matcher(command);
+                if (name.find() && wanted.remove(name.group(1))) {
+                    kept.add(command);
+                }
+            }
+            if (!wanted.isEmpty()) {
+                return null;
+            }
+            String goalAssertion = "(assert (! (not " + goals.get(goal) + ") :named goal))\n";
+            Context reached = context(preamble + String.join("\n", kept) + goalAssertion);
+            StringBuilder script = new StringBuilder(prelude(layer, reached)).append(preamble);
+            kept.forEach(command -> script.append(command).append('\n'));
+            return script.append(goalAssertion).append("(check-sat)\n").toString();
+        }
+    }
+
+    /**
+     * An assignment of a condition: where it is among the commands, the variable it writes
+     * as SMT-LIB writes the name, the value it writes, and the command with that value
+     * replaced by a fresh constant.
+     */
+    private record Write(int index, String variable, String value, String generalized, String fresh) {
+    }
+
+    private static final java.util.regex.Pattern LITERAL = java.util.regex.Pattern.compile("\"(?:[^\"]|\"\")*\"");
+    private static final java.util.regex.Pattern STATE_NAME = java.util.regex.Pattern.compile("\\b(st\\d+|st_final|t0)\\b");
+
+    /** The string literals of a text, quotes included: the variable names it reads, and more. */
+    private static java.util.Set<String> literals(String text) {
+        java.util.Set<String> found = new java.util.HashSet<>();
+        java.util.regex.Matcher matcher = LITERAL.matcher(text);
+        while (matcher.find()) {
+            found.add(matcher.group());
+        }
+        return found;
+    }
+
+    /** Whether a command speaks of the starting state alone. */
+    private static boolean onlyAtStart(String command) {
+        java.util.regex.Matcher matcher = STATE_NAME.matcher(command);
+        boolean any = false;
+        while (matcher.find()) {
+            if (!matcher.group(1).equals("st0")) {
+                return false;
+            }
+            any = true;
+        }
+        return any;
+    }
+
+    /** A script made to report the named assertions its unsat answer rests on. */
+    static String withCore(String script) {
+        String cored = script.replaceFirst("\\(set-option :produce-models true\\)\n",
+                "(set-option :produce-models true)\n(set-option :produce-unsat-cores true)\n");
+        return cored.replace("(check-sat)\n", "(check-sat)\n(get-unsat-core)\n");
+    }
+
+    /**
+     * The hypothesis names in a solver's answer to {@code (get-unsat-core)} - a list of
+     * names in parentheses - without the goal's.
+     */
+    public static List<String> coreNames(String detail) {
+        // The core is the first parenthesised list that is neither an error nor a model, and
+        // the solver may spread it over several lines.
+        int at = 0;
+        while ((at = detail.indexOf('(', at)) >= 0) {
+            String rest = detail.substring(at + 1).stripLeading();
+            if (rest.startsWith("error") || rest.startsWith("model") || rest.startsWith("define-fun")) {
+                at++;
+                continue;
+            }
+            int close = detail.indexOf(')', at);
+            if (close < 0) {
+                return null;
+            }
+            List<String> names = new ArrayList<>();
+            for (String name : detail.substring(at + 1, close).trim().split("\\s+")) {
+                if (name.startsWith("h_")) {
+                    names.add(name);
+                } else if (!name.isEmpty() && !name.equals("goal")) {
+                    // Not a list of assertion names after all.
+                    return null;
+                }
+            }
+            return names;
+        }
+        return null;
     }
 
     /**
@@ -199,10 +556,17 @@ public final class SmtProgram {
         renderer.declareFree(IsabelleRenderer.FINAL_STATE, SmtRenderer.Sort.STATE);
 
         List<String> commands = new ArrayList<>();
+        List<Write> writes = new ArrayList<>();
         int counter = 0;
         for (VcStatement statement : condition.getStatements()) {
             if (statement instanceof VcStatement.Invariant s) {
-                commands.add(assertion("base_inv", "(inv " + s.state() + ")"));
+                // One assertion per conjunct of inv rather than inv itself - the same claim,
+                // as Isabelle's elim conjE has it - so an unsat core can say which
+                // requirements a proof used, and a proof that used none of those changed
+                // survives the change.
+                for (String part : invariantParts) {
+                    commands.add(assertion("base_inv_" + part, "(" + part + " " + s.state() + ")"));
+                }
                 commands.add(assertion(s.state() + "_boundary", "(toEnvP " + s.state() + ")"));
             } else if (statement instanceof VcStatement.Assumption s) {
                 commands.add(assertion(s.label(), renderer.formula(s.formula())));
@@ -219,9 +583,12 @@ public final class SmtProgram {
                         renderer.expression(s.expr(), SmtRenderer.symbol(s.state()))));
             } else if (statement instanceof VcStatement.Assign s) {
                 String value = renderer.value(s.value(), s.variable().getResultType(), s.source());
-                commands.add(assertion(s.target(), "(= " + s.target() + " (setVarVal " + s.source() + " "
-                        + SmtRenderer.string(s.variable().getName()) + " "
-                        + renderer.accessPathOf(s.variable(), s.source()) + " " + value + "))"));
+                String write = "(setVarVal " + s.source() + " " + SmtRenderer.string(s.variable().getName()) + " "
+                        + renderer.accessPathOf(s.variable(), s.source()) + " ";
+                String fresh = "gen_" + s.target();
+                writes.add(new Write(commands.size(), SmtRenderer.string(s.variable().getName()),
+                        value, assertion(s.target(), "(= " + s.target() + " " + write + fresh + "))"), fresh));
+                commands.add(assertion(s.target(), "(= " + s.target() + " " + write + value + "))"));
             } else if (statement instanceof VcStatement.InputChoice s) {
                 if (SmtRenderer.sortOf(s.type()) == SmtRenderer.Sort.NAT) {
                     commands.add(assertion(s.variable() + "_nat",
@@ -287,8 +654,16 @@ public final class SmtProgram {
         }
         renderer.declarations().forEach(d -> script.append(d).append('\n'));
         renderer.axioms().forEach(a -> script.append(a).append('\n'));
-        uniquelyNamed(commands).forEach(command -> script.append(command).append('\n'));
-        return new Prepared(script.toString(), goals, labels);
+        List<String> named = new ArrayList<>();
+        uniquelyNamed(commands).forEach(command -> named.add(canonicalLine(command)));
+        List<String> parts = new ArrayList<>();
+        goals.forEach(goal -> parts.add(canonicalLine(goal)));
+        Prepared prepared = new Prepared(canonicalLines(script.toString()), named, parts, labels);
+        List<Write> canonical = new ArrayList<>();
+        writes.forEach(w -> canonical.add(new Write(w.index(), w.variable(), canonicalLine(w.value()),
+                canonicalLine(w.generalized()), w.fresh())));
+        prepared.writes = List.copyOf(canonical);
+        return prepared;
     }
 
     /**

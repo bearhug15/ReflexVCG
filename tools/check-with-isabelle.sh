@@ -3,13 +3,18 @@
 #
 #   tools/check-with-isabelle.sh <generated dir> <program theory> [proof] [name filter] [timeout]
 #   tools/check-with-isabelle.sh <generated dir> <program theory> --proofs <file> [filter] [timeout]
+#   tools/check-with-isabelle.sh <generated dir> <program theory> @infile [filter] [timeout]
 #
 # The generator writes the Reflex theories beside the conditions, so <generated dir> is
 # self-contained. This builds a base session holding those, the program theory, the loop
 # invariants and the requirements, then one session per condition on top of it - a session
 # each, so one hard goal cannot stall the rest, and `timeout` bounds it.
 #
-# Default proof is `sorry`, which only type-checks. @structural is the proof for extra
+# A condition file holds its own proofs, one per part, each between (* PROOF-BEGIN <part> *)
+# and (* PROOF-END <part> *), and the default, @infile, checks those: every condition whose
+# file holds a proof, as written - so it is counted proved only if every part is. For which
+# parts are proved, by Isabelle or by the solver, use the generator's --check. A proof given here replaces the file's own for this run only;
+# `sorry` type-checks every condition. @structural is the proof for extra
 # invariants: it unfolds every one ExtraInvariants.thy defines. The two that close most
 # loop conditions:
 #   "using assms by (simp add: setVarVal_def constants_def inv_def)"
@@ -29,8 +34,10 @@ set -e
 
 GEN="${1:?usage: check-with-isabelle.sh <generated dir> <program theory name> [proof|--proofs file] [filter] [timeout]}"
 THEORY="${2:?the theory named after the program, e.g. PalletStationTheory}"
-PROOF="${3:-sorry}"
+PROOF="${3:-@infile}"
 PROOF_FILE=""
+INFILE=""
+[ "$PROOF" = "@infile" ] && INFILE=1
 if [ "$PROOF" = "--proofs" ]; then
   PROOF_FILE="${4:?--proofs needs a file}"
   shift
@@ -58,6 +65,20 @@ recorded_proof() {
            alias[name] = substr($0, index($0, "=") + 1); sub(/^[[:space:]]+/, "", alias[name]); next }
     $1 == want { p = $2; if (p ~ /^@/) { sub(/^@/, "", p); p = alias[p] } print p; exit }
   ' "$PROOF_FILE"
+}
+
+# Whether a condition file holds a proof between its markers: anything but sorry, once the
+# comments are taken out.
+has_proof() {
+  perl -0777 -ne '
+    my $any = 0;
+    while (/\(\* PROOF-BEGIN(?: \S+)? \*\)\n(.*?)\(\* PROOF-END(?: \S+)? \*\)/sg) {
+      my $p = $1;
+      1 while $p =~ s/\(\*(?:(?!\(\*|\*\)).)*\*\)//sg;
+      $p =~ s/^\s+|\s+$//g;
+      $any = 1 unless ($p eq "" || $p eq "sorry");
+    }
+    exit($any ? 0 : 1);' "$1"
 }
 
 # Extra invariants are written for every program with processes; -x none turns them off.
@@ -115,14 +136,28 @@ for f in "$GEN"/${PREFIX}_*.thy; do
     PROOF=$(recorded_proof "$short")
     [ -n "$PROOF" ] || continue
   fi
+  if [ -n "$INFILE" ]; then
+    # Only a file holding a proof is checked: sorry and comments are not one.
+    has_proof "$f" || continue
+  fi
   if [ -n "$STRUCTURAL" ]; then
     if grep -q '=emptyState' "$f"; then PROOF="$BASE_PROOF"; else PROOF="$CYCLE_PROOF"; fi
   fi
   mkdir -p "$WORK/$short"
-  sed -e '/^  sorry$/d' -e '/^end$/d' \
-      -e "s/^\timports $THEORY LoopInvariants Requirements/\timports \"CheckBase.$THEORY\" \"CheckBase.LoopInvariants\" \"CheckBase.Requirements\"/" \
-      "$f" > "$WORK/$short/$name.thy"
-  printf '  %s\nend\n' "$PROOF" >> "$WORK/$short/$name.thy"
+  IMPORTS="s/^\timports $THEORY LoopInvariants Requirements/\timports \"CheckBase.$THEORY\" \"CheckBase.LoopInvariants\" \"CheckBase.Requirements\"/"
+  if [ -n "$INFILE" ]; then
+    sed -e "$IMPORTS" "$f" > "$WORK/$short/$name.thy"
+  elif grep -qE '^\(\* PROOF-BEGIN( [^ ]+)? \*\)$' "$f"; then
+    # Every proof block - one per part - is replaced; everything else stays as written.
+    PROOF_TEXT="  $PROOF" awk '
+      /^\(\* PROOF-BEGIN( [^ ]+)? \*\)$/ { print; print ENVIRON["PROOF_TEXT"]; skip = 1; next }
+      /^\(\* PROOF-END( [^ ]+)? \*\)$/ { skip = 0 }
+      !skip { print }' "$f" | sed -e "$IMPORTS" > "$WORK/$short/$name.thy"
+  else
+    # Written before proof blocks: the proof goes after the lemma.
+    sed -e '/^  sorry$/d' -e '/^end$/d' -e "$IMPORTS" "$f" > "$WORK/$short/$name.thy"
+    printf '  %s\nend\n' "$PROOF" >> "$WORK/$short/$name.thy"
+  fi
   { echo "session Check_$short in \"$short\" = CheckBase +"
     echo "  options [document = false, timeout = $TIMEOUT$QUICK]"
     echo "  theories $name"; echo; } >> "$WORK/ROOT"
@@ -166,11 +201,13 @@ fi
 echo
 if [ -n "$PROOF_FILE" ]; then
   echo "proved $proved of ${#sessions[@]} recorded in $PROOF_FILE"
+elif [ -n "$INFILE" ]; then
+  echo "proved $proved of ${#sessions[@]} conditions whose files hold a proof"
 else
   [ -n "$STRUCTURAL" ] && PROOF="@structural"
   echo "proved $proved of ${#sessions[@]} with: $PROOF"
 fi
 echo "log: $WORK/build.out"
 # A recorded proof that stopped working is a regression, so say so in the exit code.
-[ -n "$PROOF_FILE" ] && [ "$proved" -lt "${#sessions[@]}" ] && exit 1
+[ -n "$PROOF_FILE$INFILE" ] && [ "$proved" -lt "${#sessions[@]}" ] && exit 1
 exit 0

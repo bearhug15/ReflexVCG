@@ -217,14 +217,19 @@ public class ExtraInvariantGenerator {
         for (ExtraInvariant invariant : relevantTo(condition)) {
             assumptions.add(new VcStatement.Assumption(invariant.name(), applied(invariant.name(), start)));
         }
-        processed.getStatements().addAll(at + 1, assumptions);
+        for (int i = 0; i < assumptions.size(); i++) {
+            processed.insert(at + 1 + i, assumptions.get(i));
+        }
         return processed;
     }
 
     /**
      * The conditions showing the mid and low invariants are kept: one for each cycle, and
      * one for the base case. Each assumes all of them where it starts - not only the
-     * relevant ones - since that is the induction hypothesis.
+     * relevant ones - since that is the induction hypothesis: one hypothesis each, named
+     * after the invariant, as {@code inv} is assumed one conjunct at a time, so that a
+     * proof's unsat core says which of them it needed, and a core naming only some is
+     * reused when the others change.
      */
     public List<VerificationCondition> obligations(VerificationCondition condition) {
         if (!isEnabled() || condition.getKind() != VerificationCondition.Kind.MAIN
@@ -233,12 +238,26 @@ public class ExtraInvariantGenerator {
         }
         VerificationCondition obligation = condition.copy();
         obligation.setKind(VerificationCondition.Kind.EXTRA_INVARIANT);
+        if (condition.getKey() != null) {
+            obligation.setKey("EXTRA|" + condition.getKey());
+        }
         obligation.setConclusion(applied(COMBINED, condition.getFinalState()));
         int at = invariantPosition(condition);
         if (at >= 0) {
             String start = ((VcStatement.Invariant) condition.getStatements().get(at)).state();
-            obligation.getStatements().add(at + 1,
-                    new VcStatement.Assumption("extra_inv", applied(COMBINED, start)));
+            Set<String> stated = new java.util.HashSet<>();
+            for (VcStatement statement : obligation.getStatements()) {
+                if (statement instanceof VcStatement.Assumption assumption) {
+                    stated.add(assumption.label());
+                }
+            }
+            int next = at + 1;
+            for (ExtraInvariant invariant : selectedInvariants()) {
+                if (stated.add(invariant.name())) {
+                    obligation.insert(next++,
+                            new VcStatement.Assumption(invariant.name(), applied(invariant.name(), start)));
+                }
+            }
             obligation.setNote("the extra invariants are kept by this cycle");
         } else {
             obligation.setNote("the extra invariants hold when the program starts");

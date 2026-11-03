@@ -98,7 +98,7 @@ class GraphExportTest {
         String dot = graph.toDot();
 
         assertTrue(dot.contains("subgraph cluster_"), "the body is a box of its own:\n" + dot);
-        assertTrue(dot.contains("label=\"one iteration of loopInv0\""), dot);
+        assertTrue(dot.contains("label=\"one iteration of loopInv_Summing_summing_0\""), dot);
         assertTrue(dot.contains("[label=\"iterate\""), "an edge into the body:\n" + dot);
         assertTrue(dot.contains("[label=\"repeat\""), "and one back out of it:\n" + dot);
         assertTrue(dot.contains("[label=\"loop done\"]"), "and one past the loop:\n" + dot);

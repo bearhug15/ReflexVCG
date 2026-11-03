@@ -191,13 +191,24 @@ class ExtraInvariantGeneratorTest {
         assertEquals(cycles.size(), obligations.size(), "one obligation per main condition");
         assertEquals(names(theories(withHigh, "_VC")), names(cycles), "no main condition is renamed");
 
+        // The members of extraInv, each assumed on its own where a cycle starts.
+        List<String> members = new ArrayList<>();
+        java.util.regex.Matcher member = java.util.regex.Pattern.compile("\\((extra_\\w+) s\\)")
+                .matcher(extra.substring(extra.indexOf("definition extraInv")));
+        while (member.find()) {
+            members.add(member.group(1));
+        }
+        assertFalse(members.isEmpty(), extra);
         int bases = 0;
         for (Path obligation : obligations) {
             String text = Files.readString(obligation);
             assertTrue(text.contains("imports ThermopotTheory LoopInvariants Requirements\n"), text);
-            assertTrue(text.contains("shows \"(extraInv st_final)\""), text);
-            if (text.contains("base_inv:")) {
-                assertTrue(text.contains("extra_inv:\"(extraInv st0)\""), text);
+            assertTrue(text.contains("lemma condition: \"(extraInv st_final)\""), text);
+            if (text.contains("base_constants:")) {
+                assertFalse(text.contains("(extraInv st0)"), "assumed member by member: " + text);
+                for (String name : members) {
+                    assertTrue(text.contains(name + ":\"(" + name + " st0)\""), name + ": " + text);
+                }
             } else {
                 bases++;
             }
@@ -215,7 +226,7 @@ class ExtraInvariantGeneratorTest {
         int checked = 0;
         for (Path condition : theories(output, "_VC")) {
             String text = Files.readString(condition);
-            if (!text.contains("base_inv:")) {
+            if (!text.contains("base_constants:")) {
                 continue;
             }
             boolean maintaining = text.contains("''HeaterController''=''maintaining''")

@@ -10,7 +10,7 @@
 # program does. Regenerate this file rather than renumbering it by hand.
 
 @simp = using assms by (simp add: setVarVal_def constants_def inv_def)
-@auto = using assms by (auto simp add: setVarVal_def constants_def inv_def substate_refl loopInv0_def loopInv1_def loopInv2_def loopInv3_def loopInv4_def)
+@auto = using assms by (auto simp add: setVarVal_def constants_def inv_def substate_refl loopInv_Palletiser_scanning_0_def loopInv_Palletiser_sorting_0_def loopInv_Palletiser_sorting_1_def loopInv_Palletiser_packing_0_def loopInv_Palletiser_packing_1_def)
 
 # --- loops -----------------------------------------------------------------------------
 # Every entry, every variant bound, every variant decrease, and six of the seven steps.

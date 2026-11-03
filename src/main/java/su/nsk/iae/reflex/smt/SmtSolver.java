@@ -208,7 +208,8 @@ public final class SmtSolver {
         }
         String rest = output.lines().skip(1).reduce("", (a, b) -> a + b + "\n").strip();
         return switch (first) {
-            case "unsat" -> new Answer(Verdict.UNSAT, "", millis);
+            // What follows an unsat is the core, when one was asked for.
+            case "unsat" -> new Answer(Verdict.UNSAT, rest, millis);
             case "sat" -> new Answer(Verdict.SAT, rest, millis);
             case "unknown" -> new Answer(Verdict.UNKNOWN, rest, millis);
             default -> new Answer(Verdict.ERROR, output, millis);

@@ -69,6 +69,28 @@ public final class ReflexVcg {
     private long smtConditionBudgetMillis;
     private AnnTranslator.TemporalStyle temporalStyle = AnnTranslator.TemporalStyle.QUANTIFIED;
     private List<SmtDischarger.Outcome> smtOutcomes = List.of();
+    private VcWriter.Naming naming = VcWriter.Naming.NUMBERED;
+    /** The source text, which a run against a store records a hash of. */
+    private String sourceText = "";
+    private Path storePath;
+    private su.nsk.iae.reflex.incremental.IncrementalRun.Mode storeMode =
+            su.nsk.iae.reflex.incremental.IncrementalRun.Mode.INCREMENTAL;
+    private boolean retryUnknown;
+    private boolean keepCores;
+    private boolean slice;
+    private java.util.Map<String, String> importedProofs = java.util.Map.of();
+    /** How long Isabelle may take over one stale proof replayed; 0 replays nothing. */
+    private long replaySeconds;
+    private String replayNote;
+    /** How long Isabelle may take over one condition file in the final check; 0 checks nothing. */
+    private long checkSeconds;
+    private su.nsk.iae.reflex.incremental.VerificationGate.Verdict verdict;
+    private String incrementalReport;
+    private List<VcWriter.Written> written = List.of();
+    /** Each condition the last generation wrote, with every proof at sorry, by name. */
+    private java.util.Map<String, String> lastExpected = java.util.Map.of();
+    private String recheckNote;
+    private ProofKeeperSummary proofSummary = new ProofKeeperSummary(List.of(), List.of());
 
     private ReflexVcg(IrProgram program, AnnotationBinder annotations) {
         this.program = program;
@@ -97,6 +119,7 @@ public final class ReflexVcg {
 
         ReflexVcg generator = new ReflexVcg(program, annotations);
         generator.writeTargetWarnings = WriteTargetCheck.run(program);
+        generator.sourceText = Files.readString(source, StandardCharsets.UTF_8);
         return generator;
     }
 
@@ -137,6 +160,17 @@ public final class ReflexVcg {
      * @return the number of conditions written
      */
     public int generate(Path destination) {
+        if (storePath == null) {
+            return generate(destination, null);
+        }
+        try (su.nsk.iae.reflex.incremental.IncrementalRun run = su.nsk.iae.reflex.incremental.IncrementalRun.open(
+                storePath, program.getName(), sourceText, storeMode)) {
+            return generate(destination, run);
+        }
+    }
+
+    private int generate(Path destination, su.nsk.iae.reflex.incremental.IncrementalRun run) {
+        long started = System.currentTimeMillis();
         Cfg graph = getCfg();
 
         List<CfgNode.Unsupported> unsupported = graph.unsupportedNodes();
@@ -153,9 +187,10 @@ public final class ReflexVcg {
                 : new ExtraInvariantGenerator(program, graph, annotations, extraInvariantSelection);
         // The annotation invariants are registered with the rest, so everything a condition
         // may rely on can be found in one place by its tags.
-        List<Term> globalTerms = globalInvariants(annotationTranslator(), extras);
+        List<SmtProgram.Requirement> globalTerms = globalInvariants(annotationTranslator(), extras);
         TermRenderer renderer = new TermRenderer();
-        List<String> globals = globalTerms.stream().map(renderer::render).toList();
+        List<VcWriter.Requirement> globals = globalTerms.stream()
+                .map(r -> new VcWriter.Requirement(r.name(), renderer.render(r.formula()))).toList();
         List<SmtProgram.LoopInvariant> loopTerms = new ArrayList<>();
         List<VcWriter.RenderedLoopInvariant> loops =
                 loopInvariants(graph, annotationTranslator(), extras, loopTerms);
@@ -167,14 +202,30 @@ public final class ReflexVcg {
         if (discharger != null) {
             discharger.setConditionBudgetMillis(smtConditionBudgetMillis);
             discharger.setKeepProvedQueries(keepProved);
+            // Without a store the cores are only reported; with one they are kept for reuse too.
+            discharger.setKeepCores(keepCores);
+            if (run != null) {
+                discharger.setCache(run.cache());
+                discharger.setRetryUnknown(retryUnknown);
+                discharger.setSlice(slice);
+                discharger.setVerifyCache(run.getMode() == su.nsk.iae.reflex.incremental.IncrementalRun.Mode.VERIFY);
+            }
         }
-        VcWriter writer = new VcWriter(destination, program.getName());
+        VcWriter writer = run != null
+                ? new VcWriter(destination, program.getName(), "run" + run.getRun())
+                : new VcWriter(destination, program.getName());
+        writer.setNaming(naming);
+        writer.setImportedProofs(importedProofs);
+        if (run != null) {
+            writer.setListener(run.listener());
+        }
         // Every condition is written, and with a solver also tried: one it proves is taken
         // back out once all have been tried, so the numbering is the same either way.
         java.util.function.Consumer<VerificationCondition> issue = condition -> {
             String name = writer.write(condition);
             if (name != null && discharger != null) {
-                discharger.submit(name, condition);
+                VcWriter.Written last = writer.getLog().get(writer.getLog().size() - 1);
+                discharger.submit(name, condition, run == null ? 0 : run.priority(last.key(), last.fingerprint()));
             }
         };
 
@@ -197,10 +248,280 @@ public final class ReflexVcg {
             }
             extras.obligations(condition).forEach(issue);
         });
+        writer.finish();
+        if (replaySeconds > 0) {
+            replay(destination, writer);
+        }
+        written = List.copyOf(writer.getLog());
+        lastExpected = new java.util.LinkedHashMap<>(writer.getExpected());
+        proofSummary = new ProofKeeperSummary(writer.getProofs().getArchived(), writer.getProofs().getRemoved());
+        long generated = System.currentTimeMillis();
         if (discharger != null) {
-            discharge(discharger, destination);
+            discharge(discharger, destination, writer);
+        }
+        java.util.Map<String, SmtDischarger.Outcome> byName = new java.util.LinkedHashMap<>();
+        smtOutcomes.forEach(o -> byName.put(o.name(), o));
+        if (checkSeconds > 0) {
+            // The check takes nothing from earlier runs as given.
+            verdict = su.nsk.iae.reflex.incremental.VerificationGate.check(destination, program.getName(), written,
+                    lastExpected, byName, java.util.Map.of(), su.nsk.iae.reflex.incremental.IsabelleRunner.locate(),
+                    run == null ? null : run.getStore(), run == null ? 0 : run.getRun(), checkSeconds);
+            su.nsk.iae.reflex.incremental.ProofKeeper.writeIfChanged(destination.resolve("VerificationReport.txt"),
+                    verdict.report());
+            su.nsk.iae.reflex.incremental.Statuses.write(destination, program.getName(), written, verdict.standing(),
+                    optionsDescription());
+        } else {
+            // Without it, each file's status says what the solver proved, now or for the same
+            // condition before, and keeps what an earlier check found of a file still the same.
+            java.util.Map<String, java.util.Map<String, su.nsk.iae.reflex.incremental.ConditionStatus.Part>> kept =
+                    su.nsk.iae.reflex.incremental.Statuses.trusted(destination, program.getName(), written);
+            su.nsk.iae.reflex.incremental.Statuses.write(destination, program.getName(), written,
+                    su.nsk.iae.reflex.incremental.VerificationGate.check(destination, program.getName(), written,
+                            lastExpected, byName, kept, java.util.Optional.empty(), null, 0, 0).standing(),
+                    optionsDescription());
+        }
+        if (run != null) {
+            java.util.Map<String, SmtDischarger.Outcome> outcomes = new java.util.LinkedHashMap<>();
+            smtOutcomes.forEach(o -> outcomes.put(o.name(), o));
+            incrementalReport = run.finish(new su.nsk.iae.reflex.incremental.IncrementalRun.Facts(
+                    written, outcomes, discharger == null ? 0 : discharger.getSolverCalls(),
+                    discharger == null ? 0 : discharger.getSlicedProofs(),
+                    discharger == null ? List.of() : discharger.getDiscrepancies(),
+                    generated - started, System.currentTimeMillis() - generated,
+                    proofSummary.archived().size(), proofSummary.removed().size()), destination);
         }
         return writer.getWritten();
+    }
+
+    /**
+     * Generates against a store: answers the solver gave before are not asked for again,
+     * and each run is remembered, so the next can say what changed. Null, the default,
+     * generates as if for the first time and remembers nothing.
+     *
+     * @param path where the store is, without the {@code .mv.db} the database adds
+     */
+    public void setStore(Path path, su.nsk.iae.reflex.incremental.IncrementalRun.Mode mode) {
+        this.storePath = path;
+        this.storeMode = mode;
+    }
+
+    /**
+     * Whether, with a store, each proof's unsat core is found and kept, so that a proof using
+     * none of what a later edit changed is reused. Off by default: it costs two more solver
+     * calls per proof.
+     */
+    public void setKeepCores(boolean keep) {
+        this.keepCores = keep;
+    }
+
+    /**
+     * Whether each part is first asked with every assignment outside its cone of influence
+     * generalised, so its answer survives edits to what those assignments write. Off by
+     * default: a part the sliced form cannot prove is asked twice.
+     */
+    public void setSlice(boolean slice) {
+        this.slice = slice;
+    }
+
+    /** Whether a query the solver could not settle before is asked again with no more time. */
+    public void setRetryUnknown(boolean retry) {
+        this.retryUnknown = retry;
+    }
+
+    /** The report of the last generation against a store, also written as IncrementalReport.txt. */
+    public String getIncrementalReport() {
+        return incrementalReport;
+    }
+
+    /** What happened to the files of an earlier run: those copied to the archive, and those removed. */
+    public record ProofKeeperSummary(List<Path> archived, List<Path> removed) {
+    }
+
+    /** Every condition the last generation wrote, with its key, fingerprint and proof. */
+    public List<VcWriter.Written> getWritten() {
+        return written;
+    }
+
+    public ProofKeeperSummary getProofSummary() {
+        return proofSummary;
+    }
+
+    /**
+     * Tries every stale proof - one written for an earlier version of its condition - on the
+     * condition as it is now, in Isabelle, and puts back those Isabelle accepts. Isabelle
+     * alone decides; without one, they stay beside sorry.
+     */
+    private void replay(Path destination, VcWriter writer) {
+        List<su.nsk.iae.reflex.incremental.ProofReplay.Stale> stale = new ArrayList<>();
+        for (VcWriter.Written w : writer.getLog()) {
+            for (su.nsk.iae.reflex.incremental.ProofKeeper.PartDecision part : w.parts()) {
+                if (part.status() == su.nsk.iae.reflex.incremental.ProofKeeper.Status.STALE && part.quoted() != null) {
+                    stale.add(new su.nsk.iae.reflex.incremental.ProofReplay.Stale(
+                            destination.resolve(w.name() + ".thy"), part.part(), part.quoted(), part.source()));
+                }
+            }
+        }
+        if (stale.isEmpty()) {
+            return;
+        }
+        java.util.Optional<su.nsk.iae.reflex.incremental.IsabelleRunner> isabelle =
+                su.nsk.iae.reflex.incremental.IsabelleRunner.locate();
+        if (isabelle.isEmpty()) {
+            replayNote = stale.size() + " stale proof(s) not replayed: no Isabelle found "
+                    + "(set ISABELLE_HOME, or -Disabelle=<its home>); they stay beside sorry";
+            return;
+        }
+        List<su.nsk.iae.reflex.incremental.ProofReplay.Replayed> replayed = su.nsk.iae.reflex.incremental.ProofReplay.run(
+                isabelle.get(), destination, program.getName(), stale, writer.unfoldableDefinitions(), replaySeconds);
+        java.util.Map<String, Integer> byRung = new java.util.LinkedHashMap<>();
+        for (su.nsk.iae.reflex.incremental.ProofReplay.Replayed part : replayed) {
+            try {
+                String text = Files.readString(part.file(), StandardCharsets.UTF_8).replace("\r\n", "\n");
+                String proof = "  (* replayed: " + part.rung() + ", from a proof of an earlier version *)\n"
+                        + part.proof().replaceAll("^\\n+|\\n+$", "");
+                su.nsk.iae.reflex.incremental.ProofKeeper.writeIfChanged(part.file(),
+                        su.nsk.iae.reflex.incremental.ProofReplay.replaceBlock(text, part.part(), proof));
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+            String name = part.file().getFileName().toString().replaceFirst("\\.thy$", "");
+            writer.setPartStatus(name, part.part(), su.nsk.iae.reflex.incremental.ProofKeeper.Status.REPLAYED);
+            byRung.merge(part.rung(), 1, Integer::sum);
+        }
+        replayNote = "Replayed stale proofs: Isabelle accepted " + replayed.size() + " of " + stale.size()
+                + " parts for the conditions as they are now " + byRung
+                + "; the rest stay beside sorry (log: isabelle-work/replay/build.out)";
+    }
+
+    /**
+     * Whether the generation ends by deciding whether every condition is proved - by the
+     * solver in this run, or by Isabelle from the proof in its file - each file built with at
+     * most this much time; 0, the default, decides nothing.
+     */
+    public void setCheckSeconds(long seconds) {
+        this.checkSeconds = seconds;
+    }
+
+    /**
+     * The options that decide what the conditions are, as {@code VerificationStatus.txt}
+     * records them: {@code x=<kinds> t=<style> a=<static analysis> names=<naming>}.
+     */
+    public String optionsDescription() {
+        return "x=" + extraInvariantSelection + " t=" + temporalStyle.name().toLowerCase()
+                + " a=" + staticAnalysis + " names=" + naming.name().toLowerCase();
+    }
+
+    /** Takes the options {@link #optionsDescription} wrote. */
+    private void adoptOptions(String description) {
+        for (String option : description.trim().split("\\s+")) {
+            int equals = option.indexOf('=');
+            if (equals < 0) {
+                continue;
+            }
+            String value = option.substring(equals + 1);
+            switch (option.substring(0, equals)) {
+                case "x" -> setExtraInvariantSelection(Selection.parse(value));
+                case "t" -> setTemporalStyle(AnnTranslator.TemporalStyle.valueOf(value.toUpperCase()));
+                case "a" -> setStaticAnalysis(Boolean.parseBoolean(value));
+                case "names" -> setNaming(VcWriter.Naming.valueOf(value.toUpperCase()));
+                default -> {
+                }
+            }
+        }
+    }
+
+    /**
+     * Checks the conditions printed in {@code destination} without generating anything there:
+     * which proofs written into them since are proved now. Generates them again into a folder
+     * of its own - with the options the folder records it was generated with - to know what
+     * they must say, refuses a folder that is not what the program generates, then keeps every
+     * part a status line still vouches for, builds the other parts that hold a proof in
+     * Isabelle, and brings every status line up to date. Without Isabelle, nothing is built and
+     * a proof is {@code unchecked}.
+     *
+     * @param seconds the most Isabelle may take over one file
+     */
+    public su.nsk.iae.reflex.incremental.VerificationGate.Verdict recheck(Path destination, long seconds)
+            throws IOException {
+        return recheck(destination, seconds, su.nsk.iae.reflex.incremental.IsabelleRunner.locate());
+    }
+
+    /** {@link #recheck(Path, long)} with the given prover, or none. */
+    public su.nsk.iae.reflex.incremental.VerificationGate.Verdict recheck(Path destination, long seconds,
+            java.util.Optional<? extends su.nsk.iae.reflex.incremental.Kernel> kernel) throws IOException {
+        java.util.Optional<String> recorded = su.nsk.iae.reflex.incremental.Statuses.options(destination);
+        recorded.ifPresent(this::adoptOptions);
+        recheckNote = recorded.isPresent()
+                ? "Rechecking with the options the conditions were generated with: " + recorded.get()
+                : "No " + su.nsk.iae.reflex.incremental.Statuses.FILE + " in the folder: rechecking with the options given ("
+                        + optionsDescription() + ")";
+        Path regenerated = Files.createTempDirectory("reflexvcg-recheck");
+        SmtSolver solver = smtSolver;
+        Path store = storePath;
+        long check = checkSeconds;
+        long replay = replaySeconds;
+        java.util.Map<String, String> imported = importedProofs;
+        boolean cores = keepCores;
+        try {
+            smtSolver = null;
+            storePath = null;
+            checkSeconds = 0;
+            replaySeconds = 0;
+            importedProofs = java.util.Map.of();
+            keepCores = false;
+            generate(regenerated, null);
+            verdict = su.nsk.iae.reflex.incremental.Recheck.run(destination, regenerated, program.getName(), written,
+                    lastExpected, optionsDescription(), kernel, seconds);
+            return verdict;
+        } finally {
+            smtSolver = solver;
+            storePath = store;
+            checkSeconds = check;
+            replaySeconds = replay;
+            importedProofs = imported;
+            keepCores = cores;
+            try (var walk = Files.walk(regenerated)) {
+                for (Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                    Files.deleteIfExists(p);
+                }
+            }
+        }
+    }
+
+    /** What options {@link #recheck} used, and where it took them from. */
+    public String getRecheckNote() {
+        return recheckNote;
+    }
+
+    /** The verdict of the last generation's check, or null when none was asked for. */
+    public su.nsk.iae.reflex.incremental.VerificationGate.Verdict getVerdict() {
+        return verdict;
+    }
+
+    /**
+     * Whether a proof written for an earlier version of a condition is tried in Isabelle on
+     * the new one, each with at most this much time; 0, the default, tries none.
+     */
+    public void setReplaySeconds(long seconds) {
+        this.replaySeconds = seconds;
+    }
+
+    /** What replaying stale proofs came to, or null when none were tried. */
+    public String getReplayNote() {
+        return replayNote;
+    }
+
+    /**
+     * Proofs from a proofs file, by condition name - {@code VC7} - written into the files of
+     * conditions that hold none, so they are kept with the conditions from then on.
+     */
+    public void setImportedProofs(java.util.Map<String, String> proofs) {
+        this.importedProofs = proofs;
+    }
+
+    /** How condition files are named: by number, the default, or by a hash of their key. */
+    public void setNaming(VcWriter.Naming naming) {
+        this.naming = naming;
     }
 
     /**
@@ -208,7 +529,7 @@ public final class ReflexVcg {
      * theory file is removed, unless proved conditions are to be kept - and the report says
      * what became of each.
      */
-    private void discharge(SmtDischarger discharger, Path destination) {
+    private void discharge(SmtDischarger discharger, Path destination, VcWriter writer) {
         smtOutcomes = discharger.run();
         for (SmtDischarger.Outcome outcome : smtOutcomes) {
             if (outcome.status() != SmtDischarger.Status.PROVED) {
@@ -216,6 +537,10 @@ public final class ReflexVcg {
             }
             Path theory = destination.resolve(outcome.name() + ".thy");
             try {
+                if (writer.getProofs().carriesProof(theory)) {
+                    // Somebody proved it by hand as well: their file stays as it is.
+                    continue;
+                }
                 if (!keepProved) {
                     Files.deleteIfExists(theory);
                 } else if (Files.exists(theory)) {
@@ -227,7 +552,7 @@ public final class ReflexVcg {
                     if (before >= 0) {
                         text = text.substring(0, before + 1) + discharger.provedComment(outcome)
                                 + text.substring(before + 1);
-                        Files.writeString(theory, text, StandardCharsets.UTF_8);
+                        su.nsk.iae.reflex.incremental.ProofKeeper.writeIfChanged(theory, text);
                     }
                 }
             } catch (IOException e) {
@@ -237,14 +562,18 @@ public final class ReflexVcg {
         try {
             Files.writeString(destination.resolve("SmtReport.txt"), SmtDischarger.report(
                     smtOutcomes, discharger.getSolver(), discharger.getTimeoutMillis(),
-                    discharger.getConditionBudgetMillis()), StandardCharsets.UTF_8);
+                    discharger.getConditionBudgetMillis(), discharger.getProgram()), StandardCharsets.UTF_8);
+            if (discharger.isKeepingCores()) {
+                Files.writeString(destination.resolve("SmtCores.txt"), SmtDischarger.coreReport(smtOutcomes),
+                        StandardCharsets.UTF_8);
+            }
         } catch (IOException e) {
             throw new java.io.UncheckedIOException(e);
         }
     }
 
     /** The program's theories in SMT-LIB, from the same terms the Isabelle ones are printed from. */
-    private SmtProgram smtProgram(List<Term> globals, List<SmtProgram.LoopInvariant> loops,
+    private SmtProgram smtProgram(List<SmtProgram.Requirement> globals, List<SmtProgram.LoopInvariant> loops,
                                   ExtraInvariantGenerator extras) {
         List<SmtProgram.ExtraInvariant> high = extras.invariantsInInv().stream()
                 .map(e -> new SmtProgram.ExtraInvariant(e.name(), e.formula())).toList();
@@ -339,10 +668,16 @@ public final class ReflexVcg {
      * <p>Which one an invariant is decides how far it reaches: a program invariant holds at
      * every state, a process invariant only while that process runs, and a state invariant
      * only while it is in that state.
+     *
+     * <p>Each is named after where it is written and its place among the invariants written
+     * there - {@code req_0} on the program, {@code req_Pump_1} on a process,
+     * {@code req_Pump_idle_0} on a state - so adding one renames none written elsewhere.
      */
-    private List<Term> globalInvariants(AnnTranslator translator, ExtraInvariantGenerator extras) {
+    private List<SmtProgram.Requirement> globalInvariants(AnnTranslator translator, ExtraInvariantGenerator extras) {
         Term state = new Term.Var("s");
-        List<Term> invariants = new ArrayList<>();
+        List<SmtProgram.Requirement> invariants = new ArrayList<>();
+        java.util.Map<String, Integer> perOwner = new java.util.HashMap<>();
+        java.util.Set<String> taken = new java.util.HashSet<>();
 
         forEachAnnotation((owner, annotation) -> {
             if (annotation.getKind() != Annotation.Kind.INVARIANT) {
@@ -355,9 +690,20 @@ public final class ReflexVcg {
             Term formula = translator.translateInvariant(
                     annotation, state, owner.scale(), owner.process(), owner.state());
             extras.registerAnnotationInvariant(annotation, formula, owner.process(), owner.state());
-            invariants.add(formula);
+            String where = "req" + (owner.process() == null ? "" : "_" + identifier(owner.process()))
+                    + (owner.state() == null ? "" : "_" + identifier(owner.state()));
+            String name = where + "_" + (perOwner.merge(where, 1, Integer::sum) - 1);
+            while (!taken.add(name)) {
+                name = name + "'";
+            }
+            invariants.add(new SmtProgram.Requirement(name, formula));
         });
         return invariants;
+    }
+
+    /** A name made fit to be part of an Isabelle identifier. */
+    private static String identifier(String name) {
+        return name.replaceAll("[^A-Za-z0-9_]", "_");
     }
 
     /**

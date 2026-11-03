@@ -72,7 +72,7 @@ class WithinExitsGenerationTest {
     }
 
     private static String shows(String condition) {
-        return condition.substring(condition.indexOf("shows"));
+        return condition.substring(condition.indexOf("lemma condition:"));
     }
 
     /**
@@ -114,7 +114,7 @@ class WithinExitsGenerationTest {
                 .filter(c -> !c.contains("''Alarm''=''ringing''"))
                 .findFirst().orElseThrow();
         String owed = shows(fromGuard);
-        assertTrue(owed.startsWith("shows \"(((getPstate st4 ''Alarm'') = ''ringing'') \\<longrightarrow> "
+        assertTrue(owed.startsWith("lemma condition: \"(((getPstate st4 ''Alarm'') = ''ringing'') \\<longrightarrow> "
                 + "((theBool (getVarVal st4 ''inp_3'' [])) \\<longrightarrow>"), owed);
         // The window on's trigger opened, measured from there in cycles.
         assertTrue(owed.contains("((toEnvNum sa"), owed);

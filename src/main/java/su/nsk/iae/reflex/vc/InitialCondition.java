@@ -29,6 +29,8 @@ public final class InitialCondition {
 
     public static VerificationCondition build(IrProgram program) {
         VerificationCondition condition = new VerificationCondition();
+        // There is one base case, whatever the program.
+        condition.setKey("INIT|");
         Counter counter = new Counter();
         String current = counter.next();
 

@@ -47,10 +47,12 @@ public final class NormalizationPass {
     private void normalizeProcess(IrProcess process) {
         List<IrState> original = new ArrayList<>(process.getStates());
         List<IrState> normalized = new ArrayList<>();
-        lightCounter = 0;
 
         for (int i = 0; i < original.size(); i++) {
             IrState state = original.get(i);
+            // Numbered within the state they come from, so a wait added to one state renames
+            // nothing split out of another.
+            lightCounter = 0;
             // Resolved against the original ordering: the light states appended below
             // must not become the target of a `set next state`.
             nextStateName = i + 1 < original.size() ? original.get(i + 1).getName() : null;

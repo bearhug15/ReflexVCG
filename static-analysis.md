@@ -259,9 +259,13 @@ replaces what was known by its result, and a change that may have happened weake
 1. `p.reachE = false ∧ p.s = error` - discard.
 2. `p.reachS = false ∧ p.startS = false ∧ p.s = stop` - discard.
 
-The same facts seed `Poss`: `Init(p) = {active} ∪ {stop | p.reachS ∨ p.startS} ∪ {error | p.reachE}`.
-So a status check can be discarded on them too (`process p in state inactive` for a process
-that can never be stopped or failed).
+Facts about the start of a cycle seed `Poss`:
+`Init(p) = {active} ∪ {stop | p.reachS ∨ p ≠ p₁} ∪ {error | p.reachE}`. So a status check can
+be discarded on them too (`process p in state inactive` for a process that can never be stopped
+or failed). `startS` is not one of them: it speaks of `p`'s turn in the first cycle, and a
+process started before its turn is stopped until the start - every process but the first is
+stopped when the program begins. Seeding with `startS` discarded the first cycle of
+`programs-extra/checkBeforeStart.rcs`, a check of a process made before it is started.
 
 *Sound:* 3.1 and 3.2.
 
@@ -364,7 +368,8 @@ order, with loops as possible changes.
 random inputs, over the graph the conditions come from. It replays each cycle's path through
 `StaticAnalysis.step`, the same call the enumerator makes, and fails if a cycle a run performed is
 rejected. `programs-extra/analysisStress.rcs` is written to reach every rule, and
-`groupFirstStates.rcs` to reach 4.7.3/4.7.4. The test was checked against the bugs it is meant to
+`groupFirstStates.rcs` to reach 4.7.3/4.7.4, `checkBeforeStart.rcs` a check made before the
+checked process is first started. The test was checked against the bugs it is meant to
 catch, each put back in turn: global timer resets, ignored loop bodies, unfiled self-changes, and
 the lost "may stay". Each makes it fail.
 
@@ -411,7 +416,7 @@ the first process.
 | Algorithm 5 | `p'.startS = true` | `false` | misprint, confirmed |
 | Algorithm 6 | self-changes filed only for a first-state restart | every self-change on the `≤` side | counterexamples 3.4 |
 | Algorithm 6 `nhPC` union | unspecified | enclosing value kept | either is sound |
-| 4.1 | dispatch only | also seeds `Poss` for checks | same facts |
+| 4.1 | dispatch only | `reachS`, `reachE` and the initial statuses also seed `Poss` for checks; `startS` does not | `startS` holds at the turn, not at the cycle start |
 | 4.2 | resets in `p.s` | any zeroing of `ltime p` this cycle, start by an earlier process included; `t > 0`; cleared by a loop | model semantics, confirmed |
 | 4.3-4.6 | pairwise, between-conditions garbled or (4.6) missing | one possible-status set per process | confirmed; strictly stronger, still sound |
 | 4.5 | `p ∈ p'.s'.st'.stop` notation, wrong between-condition | `Poss(p)`; 4.5.1 for any definite change, not only a start | as asked; sound, see 4.5 |

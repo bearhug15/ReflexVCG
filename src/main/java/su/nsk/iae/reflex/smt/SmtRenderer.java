@@ -124,9 +124,21 @@ final class SmtRenderer {
      *                          renderers writing into the same script do not collide
      */
     SmtRenderer(Map<String, Integer> definedPredicates, int firstChoice) {
+        this(definedPredicates, firstChoice, "");
+    }
+
+    /**
+     * @param prefix what the names of the functions this rendering introduces begin with:
+     *               the definition they belong to, so they are numbered within it and keep
+     *               their names when another definition gains or loses one
+     */
+    SmtRenderer(Map<String, Integer> definedPredicates, int firstChoice, String prefix) {
         this.definedPredicates = definedPredicates;
         this.choiceCounter = firstChoice;
+        this.prefix = prefix;
     }
+
+    private final String prefix;
 
     int nextChoice() {
         return choiceCounter;
@@ -322,7 +334,7 @@ final class SmtRenderer {
         List<String> capturedSymbols = captured.stream().map(SmtRenderer::symbol).toList();
         String applied;
         if (name == null) {
-            name = "lambda" + choiceCounter++;
+            name = prefix + "lambda" + choiceCounter++;
             lambdaNames.put(key, name);
             List<String> sorts = new ArrayList<>();
             List<String> bindings = new ArrayList<>();
@@ -457,7 +469,7 @@ final class SmtRenderer {
         String key = choice.variable() + "|" + parameters + "|" + body;
         String name = choiceNames.get(key);
         if (name == null) {
-            name = "choice" + choiceCounter++;
+            name = prefix + "choice" + choiceCounter++;
             choiceNames.put(key, name);
             List<String> sorts = new ArrayList<>();
             List<String> bindings = new ArrayList<>();

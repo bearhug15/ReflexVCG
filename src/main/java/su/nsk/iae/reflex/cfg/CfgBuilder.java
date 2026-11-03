@@ -12,11 +12,17 @@ import su.nsk.iae.reflex.ir.IrStmt;
 import su.nsk.iae.reflex.ir.IrType;
 import su.nsk.iae.reflex.preprocess.TypeEnvironment;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -37,10 +43,42 @@ public final class CfgBuilder {
     private record Fragment(CfgNode entry, CfgNode exit) {
     }
 
+    /**
+     * Where a statement sits, for the ids of the nodes it produces: the path down to its
+     * block, and how many statements of each kind the block has had so far.
+     *
+     * <p>A statement is named by what it is - an {@code if} by a hash of its condition, an
+     * assignment by its target - and numbered only among its like in the same block. An edit
+     * therefore renames nothing outside the statement it touches, except the later of two
+     * look-alike siblings when one of them is added or removed.
+     */
+    private static final class Scope {
+        private final String path;
+        private final Map<String, Integer> seen = new HashMap<>();
+
+        Scope(String path) {
+            this.path = path;
+        }
+
+        /** The segment naming the next statement of this kind: {@code IF:3fa2b1}, then {@code IF:3fa2b1#1}. */
+        String segment(String kind) {
+            int before = seen.merge(kind, 1, Integer::sum) - 1;
+            return before == 0 ? kind : kind + "#" + before;
+        }
+
+        String id(String segment) {
+            return path + "/" + segment;
+        }
+    }
+
     private final IrProgram program;
     private final AttributePreparation attributes;
     /** Named as the loops are met, so the names are stable for a given program. */
     private final List<Cfg.LoopInvariant> loopInvariants = new ArrayList<>();
+    /** How many loops each state has had so far, which numbers their invariants. */
+    private final Map<String, Integer> loopsPerState = new HashMap<>();
+    /** The state whose body is being built, which names the loops in it. */
+    private String currentState;
 
     public CfgBuilder(IrProgram program) {
         this(program, null);
@@ -95,17 +133,22 @@ public final class CfgBuilder {
         CfgNode.Join entry = new CfgNode.Join("process " + process.getName());
         CfgNode.Join exit = new CfgNode.Join("process " + process.getName() + " end");
 
+        String processId = "P:" + process.getName();
         for (IrState state : process.getStates()) {
             CfgNode.InState inState = new CfgNode.InState(process.getName(), state.getName());
+            String stateId = processId + "/S:" + state.getName();
+            inState.setOrigin(stateId, "S:" + process.getName() + "." + state.getName(),
+                    lineOf(state.getSource()));
             entry.addSuccessor(inState);
 
-            Fragment body = buildState(process, state);
+            Fragment body = buildState(process, state, new Scope(stateId));
             inState.addSuccessor(body.entry());
             body.exit().addSuccessor(exit);
         }
 
         for (String inactive : List.of("stop", "error")) {
             CfgNode.InState inState = new CfgNode.InState(process.getName(), inactive);
+            inState.setOrigin(processId + "/S:" + inactive, "S:" + process.getName() + "." + inactive, 0);
             entry.addSuccessor(inState);
             inState.addSuccessor(exit);
         }
@@ -113,18 +156,19 @@ public final class CfgBuilder {
         return new Fragment(entry, exit);
     }
 
-    private Fragment buildState(IrProcess process, IrState state) {
+    private Fragment buildState(IrProcess process, IrState state, Scope scope) {
+        currentState = process.getName() + "_" + state.getName();
         CfgNode.Join entry = new CfgNode.Join("state " + state.getName());
         CfgNode current = entry;
 
         for (IrStmt statement : state.getStatements()) {
-            Fragment fragment = buildStatement(process, statement);
+            Fragment fragment = buildStatement(process, statement, scope);
             current.addSuccessor(fragment.entry());
             current = fragment.exit();
         }
 
         if (state.getTimeout() != null) {
-            current = buildTimeout(process, state, current);
+            current = buildTimeout(process, state, current, scope);
         }
         return new Fragment(entry, current);
     }
@@ -133,18 +177,22 @@ public final class CfgBuilder {
      * A timeout splits the path: either the time spent in the state has reached the
      * bound, and the timeout body runs, or it has not and the cycle continues.
      */
-    private CfgNode buildTimeout(IrProcess process, IrState state, CfgNode current) {
+    private CfgNode buildTimeout(IrProcess process, IrState state, CfgNode current, Scope scope) {
         CfgNode.Join join = new CfgNode.Join("timeout end");
+        int line = lineOf(state.getTimeout().getBody());
 
         CfgNode.TimeoutGuard reached =
                 new CfgNode.TimeoutGuard(process.getName(), state.getTimeout().getDuration(), true);
+        reached.setOrigin(scope.id("TO=T"), "TO=T", line);
         current.addSuccessor(reached);
-        Fragment body = buildStatement(process, state.getTimeout().getBody());
+        Fragment body = buildStatement(process, state.getTimeout().getBody(),
+                new Scope(scope.id("TO=T")));
         reached.addSuccessor(body.entry());
         body.exit().addSuccessor(join);
 
         CfgNode.TimeoutGuard notReached =
                 new CfgNode.TimeoutGuard(process.getName(), state.getTimeout().getDuration(), false);
+        notReached.setOrigin(scope.id("TO=F"), "TO=F", line);
         current.addSuccessor(notReached);
         notReached.addSuccessor(join);
 
@@ -153,9 +201,91 @@ public final class CfgBuilder {
 
     // ------------------------------------------------------------------ statements
 
-    private Fragment buildStatement(IrProcess process, IrStmt statement) {
-        Fragment fragment = buildStatementKind(process, statement);
-        return statement == null ? fragment : withChecks(statement, fragment);
+    private Fragment buildStatement(IrProcess process, IrStmt statement, Scope scope) {
+        String segment = scope.segment(kindOf(statement));
+        String id = scope.id(segment);
+        Fragment fragment = buildStatementKind(process, statement, id, segment);
+        stamp(fragment, id, lineOf(statement));
+        return statement == null ? fragment : withChecks(statement, fragment, id);
+    }
+
+    /**
+     * What names a statement among its siblings: its kind and what it is about, never its
+     * body, so editing the body of an {@code if} leaves the {@code if} as it was.
+     */
+    private static String kindOf(IrStmt statement) {
+        if (statement == null || statement instanceof IrStmt.Empty) {
+            return "E";
+        }
+        if (statement instanceof IrStmt.Block) {
+            return "B";
+        }
+        if (statement instanceof IrStmt.ExprStatement expr) {
+            if (expr.getExpression() instanceof IrExpr.Assign assign) {
+                return "AS:" + assign.getTarget();
+            }
+            return "EX:" + h6(String.valueOf(expr.getExpression()));
+        }
+        if (statement instanceof IrStmt.LocalVar local) {
+            return "DL:" + local.getDeclaration().getName();
+        }
+        if (statement instanceof IrStmt.If ifStmt) {
+            return "IF:" + h6(String.valueOf(ifStmt.getCondition()));
+        }
+        if (statement instanceof IrStmt.Switch switchStmt) {
+            return "SW:" + h6(String.valueOf(switchStmt.getSelector()));
+        }
+        if (statement instanceof IrStmt.SetState) {
+            return "ST";
+        }
+        if (statement instanceof IrStmt.ResetTimer) {
+            return "RT";
+        }
+        if (statement instanceof IrStmt.ProcessControl control) {
+            return "CT:" + control.getKind().name().toLowerCase() + ":"
+                    + (control.targetsEnclosingProcess() ? "self" : control.getProcess());
+        }
+        if (statement instanceof IrStmt.For forStmt) {
+            return "FOR:" + h6(String.valueOf(forStmt.getCondition()));
+        }
+        return statement.getClass().getSimpleName();
+    }
+
+    /** The first six hex digits of the SHA-256 of a text: an anchor short enough to read. */
+    static String h6(String text) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder();
+            for (int i = 0; i < 3; i++) {
+                hex.append(String.format("%02x", digest[i]));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * Gives every node of a statement's fragment that has no origin yet the statement's -
+     * the effects it performs, the joins it opens. Nested statements were stamped first,
+     * with their own.
+     */
+    private static void stamp(Fragment fragment, String id, int line) {
+        Deque<CfgNode> pending = new ArrayDeque<>();
+        Set<CfgNode> seen = new HashSet<>();
+        pending.add(fragment.entry());
+        while (!pending.isEmpty()) {
+            CfgNode node = pending.pop();
+            if (!seen.add(node)) {
+                continue;
+            }
+            if (node.getId() == null) {
+                node.setOrigin(id, node.getDecision(), line);
+            }
+            if (node != fragment.exit()) {
+                pending.addAll(node.getSuccessors());
+            }
+        }
     }
 
     /**
@@ -164,7 +294,7 @@ public final class CfgBuilder {
      * obligation proving them; the difference is only that what follows an assume may rely
      * on it. Written in source order, so the first annotation is met first.
      */
-    private Fragment withChecks(IrStmt statement, Fragment fragment) {
+    private Fragment withChecks(IrStmt statement, Fragment fragment, String id) {
         Fragment result = fragment;
         List<Annotation> annotations = statement.getAnnotations();
         for (int i = annotations.size() - 1; i >= 0; i--) {
@@ -174,13 +304,16 @@ public final class CfgBuilder {
                 continue;
             }
             CfgNode.Check check = new CfgNode.Check(annotation);
+            check.setOrigin(id + "/@" + annotation.getKind().name().toLowerCase() + ":"
+                    + h6(annotation.getText()), null, annotation.getLine());
             check.addSuccessor(result.entry());
             result = new Fragment(check, result.exit());
         }
         return result;
     }
 
-    private Fragment buildStatementKind(IrProcess process, IrStmt statement) {
+    private Fragment buildStatementKind(IrProcess process, IrStmt statement, String id,
+                                        String segment) {
         if (statement == null || statement instanceof IrStmt.Empty) {
             CfgNode.Join node = new CfgNode.Join("empty statement");
             return new Fragment(node, node);
@@ -188,24 +321,25 @@ public final class CfgBuilder {
         if (statement instanceof IrStmt.Block block) {
             CfgNode.Join entry = new CfgNode.Join("block");
             CfgNode current = entry;
+            Scope inside = new Scope(id);
             for (IrStmt inner : block.getStatements()) {
-                Fragment fragment = buildStatement(process, inner);
+                Fragment fragment = buildStatement(process, inner, inside);
                 current.addSuccessor(fragment.entry());
                 current = fragment.exit();
             }
             return new Fragment(entry, current);
         }
         if (statement instanceof IrStmt.ExprStatement expr) {
-            return buildExpressionStatement(expr.getExpression());
+            return buildExpressionStatement(expr.getExpression(), id);
         }
         if (statement instanceof IrStmt.LocalVar local) {
-            return buildLocalDeclaration(local.getDeclaration());
+            return buildLocalDeclaration(local.getDeclaration(), id);
         }
         if (statement instanceof IrStmt.If ifStmt) {
-            return buildIf(process, ifStmt);
+            return buildIf(process, ifStmt, id, segment);
         }
         if (statement instanceof IrStmt.Switch switchStmt) {
-            return buildSwitch(process, switchStmt);
+            return buildSwitch(process, switchStmt, id, segment);
         }
         if (statement instanceof IrStmt.SetState setState) {
             return carrying(statement, effect(
@@ -219,7 +353,7 @@ public final class CfgBuilder {
             return carrying(statement, buildProcessControl(process, control));
         }
         if (statement instanceof IrStmt.For forStmt) {
-            return buildFor(process, forStmt);
+            return buildFor(process, forStmt, id);
         }
         if (statement instanceof IrStmt.CCode ccode) {
             return effect(new CfgNode.Unsupported("inline C",
@@ -241,13 +375,16 @@ public final class CfgBuilder {
      * That graph is enumerated separately, by {@code PathEnumerator}, into the conditions
      * saying the invariant holds on entry and survives one iteration.
      */
-    private Fragment buildFor(IrProcess process, IrStmt.For forStmt) {
+    private Fragment buildFor(IrProcess process, IrStmt.For forStmt, String id) {
         // Every loop's invariant gets a name, whether or not one was written for it, so a
         // condition mentions the name rather than carrying the formula. The theory holding
         // the names defines it where an annotation says what it is, and leaves it
-        // uninterpreted where nothing does.
+        // uninterpreted where nothing does. The name says which process and state the loop
+        // is in, and which of that state's loops it is - loopInv_Pump_fill_0 - so a loop
+        // added elsewhere renames none of them.
         Annotation invariant = loopInvariantOf(forStmt);
-        String invariantName = "loopInv" + loopInvariants.size();
+        String invariantName = "loopInv_" + currentState.replaceAll("[^A-Za-z0-9_]", "_") + "_"
+                + (loopsPerState.merge(currentState, 1, Integer::sum) - 1);
         loopInvariants.add(new Cfg.LoopInvariant(invariantName, lineOf(forStmt), invariant));
 
         if (ExprLowering.writes(forStmt.getCondition())) {
@@ -261,20 +398,20 @@ public final class CfgBuilder {
         CfgNode.Join entry = new CfgNode.Join("for");
         CfgNode current = entry;
         for (IrDecl.Variable declaration : forStmt.getInitDeclarations()) {
-            Fragment fragment = buildLocalDeclaration(declaration);
+            Fragment fragment = buildLocalDeclaration(declaration, id + "~init");
             current.addSuccessor(fragment.entry());
             current = fragment.exit();
         }
         if (forStmt.getInitExpression() != null) {
-            Fragment fragment = buildExpressionStatement(forStmt.getInitExpression());
+            Fragment fragment = buildExpressionStatement(forStmt.getInitExpression(), id + "~init");
             current.addSuccessor(fragment.entry());
             current = fragment.exit();
         }
 
-        Fragment body = buildStatement(process, forStmt.getBody());
+        Fragment body = buildStatement(process, forStmt.getBody(), new Scope(id + "/body"));
         CfgNode bodyExit = body.exit();
         if (forStmt.getUpdate() != null) {
-            Fragment update = buildExpressionStatement(forStmt.getUpdate());
+            Fragment update = buildExpressionStatement(forStmt.getUpdate(), id + "~update");
             bodyExit.addSuccessor(update.entry());
             bodyExit = update.exit();
         }
@@ -283,6 +420,7 @@ public final class CfgBuilder {
         CfgNode.LoopCut cut = new CfgNode.LoopCut(invariant, annotationOf(forStmt,
                 Annotation.Kind.VARIANT), invariantName, forStmt.getCondition(), body.entry(),
                 frameOf(body.entry()));
+        cut.setOrigin(id, null, lineOf(forStmt));
         // The main path does not walk the body, so the cut carries what the body may do to
         // processes - for the static analysis, a change that may or may not have happened.
         if (attributes != null) {
@@ -401,7 +539,7 @@ public final class CfgBuilder {
      * <p>An expression that can evaluate more than one way becomes a branch, since the
      * ways differ in what they write.
      */
-    private Fragment buildExpressionStatement(IrExpr expr) {
+    private Fragment buildExpressionStatement(IrExpr expr, String id) {
         List<ExprLowering.Outcome> outcomes = ExprLowering.lower(expr);
         if (outcomes.size() == 1) {
             return stepsOf(outcomes.get(0));
@@ -409,15 +547,16 @@ public final class CfgBuilder {
 
         CfgNode.Join entry = new CfgNode.Join("expression");
         CfgNode.Join exit = new CfgNode.Join("expression end");
-        for (ExprLowering.Outcome outcome : outcomes) {
-            Fragment fragment = stepsOf(outcome);
+        for (int way = 0; way < outcomes.size(); way++) {
+            Fragment fragment = stepsOf(outcomes.get(way));
+            way(fragment, id, way);
             entry.addSuccessor(fragment.entry());
             fragment.exit().addSuccessor(exit);
         }
         return new Fragment(entry, exit);
     }
 
-    private Fragment buildLocalDeclaration(IrDecl.Variable variable) {
+    private Fragment buildLocalDeclaration(IrDecl.Variable variable, String id) {
         if (variable.getInitializer() == null) {
             CfgNode.Join node = new CfgNode.Join("declaration");
             return new Fragment(node, node);
@@ -425,11 +564,16 @@ public final class CfgBuilder {
 
         CfgNode.Join entry = new CfgNode.Join("declaration");
         CfgNode.Join exit = new CfgNode.Join("declaration end");
-        for (ExprLowering.Outcome outcome : ExprLowering.lower(variable.getInitializer())) {
+        List<ExprLowering.Outcome> outcomes = ExprLowering.lower(variable.getInitializer());
+        for (int way = 0; way < outcomes.size(); way++) {
+            ExprLowering.Outcome outcome = outcomes.get(way);
             IrExpr.VarRef target = new IrExpr.VarRef(variable.getName());
             target.setResultType(variable.getType());
 
             Fragment fragment = stepsOf(outcome);
+            if (outcomes.size() > 1) {
+                way(fragment, id, way);
+            }
             CfgNode.Assign assign = new CfgNode.Assign(target, outcome.value());
             fragment.exit().addSuccessor(assign);
             entry.addSuccessor(fragment.entry());
@@ -444,32 +588,49 @@ public final class CfgBuilder {
      * and {@code a} true with {@code b} false. An outcome whose value is already a
      * constant contributes only the branch it can actually take.
      */
-    private Fragment buildIf(IrProcess process, IrStmt.If ifStmt) {
+    private Fragment buildIf(IrProcess process, IrStmt.If ifStmt, String id, String segment) {
         CfgNode.Join entry = new CfgNode.Join("if");
         CfgNode.Join exit = new CfgNode.Join("if end");
 
-        for (ExprLowering.Outcome outcome : ExprLowering.lower(ifStmt.getCondition())) {
+        List<ExprLowering.Outcome> outcomes = ExprLowering.lower(ifStmt.getCondition());
+        for (int way = 0; way < outcomes.size(); way++) {
+            ExprLowering.Outcome outcome = outcomes.get(way);
             // What evaluating the condition does happens once, before either branch.
             Fragment evaluated = stepsOf(outcome);
+            if (outcomes.size() > 1) {
+                way(evaluated, id, way);
+            }
             entry.addSuccessor(evaluated.entry());
 
             if (!outcome.isConstant(false)) {
                 addBranch(process, evaluated.exit(), exit,
-                        IrCopier.copy(outcome.value()), ifStmt.getThenBranch());
+                        IrCopier.copy(outcome.value()), ifStmt.getThenBranch(), id, segment, "T");
             }
             if (!outcome.isConstant(true)) {
                 addBranch(process, evaluated.exit(), exit,
-                        ExprLowering.not(outcome.value()), ifStmt.getElseBranch());
+                        ExprLowering.not(outcome.value()), ifStmt.getElseBranch(), id, segment, "F");
             }
         }
         return new Fragment(entry, exit);
     }
 
+    /**
+     * Marks one of the ways an expression can evaluate, where there are several: the way is
+     * the decision a path takes there, {@code ~w0}, {@code ~w1}, in the order the lowering
+     * gives them.
+     */
+    private static void way(Fragment fragment, String id, int way) {
+        String segment = id.substring(id.lastIndexOf('/') + 1);
+        fragment.entry().setOrigin(id + "~w" + way, segment + "~w" + way, 0);
+    }
+
     private void addBranch(IrProcess process, CfgNode entry, CfgNode exit,
-                           IrExpr guardCondition, IrStmt body) {
+                           IrExpr guardCondition, IrStmt body, String id, String segment,
+                           String outcome) {
         CfgNode.Guard guard = new CfgNode.Guard(guardCondition);
+        guard.setOrigin(id + "=" + outcome, segment + "=" + outcome, 0);
         entry.addSuccessor(guard);
-        Fragment fragment = buildStatement(process, body);
+        Fragment fragment = buildStatement(process, body, new Scope(id + "=" + outcome));
         guard.addSuccessor(fragment.entry());
         fragment.exit().addSuccessor(exit);
     }
@@ -479,22 +640,32 @@ public final class CfgBuilder {
      * the selector matching its label. The default is guarded by the selector matching
      * none of them.
      */
-    private Fragment buildSwitch(IrProcess process, IrStmt.Switch switchStmt) {
+    private Fragment buildSwitch(IrProcess process, IrStmt.Switch switchStmt, String id,
+                                 String segment) {
         CfgNode.Join entry = new CfgNode.Join("switch");
         CfgNode.Join exit = new CfgNode.Join("switch end");
 
         // The selector is evaluated once, before any case is chosen, so its writes happen
         // once however many cases there are.
-        for (ExprLowering.Outcome outcome : ExprLowering.lower(switchStmt.getSelector())) {
+        List<ExprLowering.Outcome> outcomes = ExprLowering.lower(switchStmt.getSelector());
+        for (int way = 0; way < outcomes.size(); way++) {
+            ExprLowering.Outcome outcome = outcomes.get(way);
             Fragment evaluated = stepsOf(outcome);
+            if (outcomes.size() > 1) {
+                way(evaluated, id, way);
+            }
             entry.addSuccessor(evaluated.entry());
-            addCases(process, switchStmt, outcome.value(), evaluated.exit(), exit);
+            addCases(process, switchStmt, outcome.value(), evaluated.exit(), exit, id, segment);
         }
         return new Fragment(entry, exit);
     }
 
+    /**
+     * A case is named by its label, not its position, so the copies normalisation makes to
+     * remove fall-through are told apart by the case they were copied into.
+     */
     private void addCases(IrProcess process, IrStmt.Switch switchStmt, IrExpr selector,
-                          CfgNode entry, CfgNode exit) {
+                          CfgNode entry, CfgNode exit, String id, String segment) {
         List<IrExpr> labels = new ArrayList<>();
         boolean hasDefault = false;
 
@@ -509,11 +680,14 @@ public final class CfgBuilder {
             }
 
             CfgNode.Guard guardNode = new CfgNode.Guard(guard);
+            String outcome = clause.isDefault() ? "default" : "case:" + clause.getLabel();
+            guardNode.setOrigin(id + "=" + outcome, segment + "=" + outcome, 0);
             entry.addSuccessor(guardNode);
 
             CfgNode current = guardNode;
+            Scope inside = new Scope(id + "=" + outcome);
             for (IrStmt statement : clause.getStatements()) {
-                Fragment fragment = buildStatement(process, statement);
+                Fragment fragment = buildStatement(process, statement, inside);
                 current.addSuccessor(fragment.entry());
                 current = fragment.exit();
             }
@@ -523,6 +697,7 @@ public final class CfgBuilder {
         if (!hasDefault) {
             // With no default, matching nothing simply falls through the switch.
             CfgNode.Guard none = new CfgNode.Guard(matchesNone(selector, labels));
+            none.setOrigin(id + "=none", segment + "=none", 0);
             entry.addSuccessor(none);
             none.addSuccessor(exit);
         }
@@ -580,7 +755,11 @@ public final class CfgBuilder {
 
     /** The source line a statement came from, or 0 for one no source produced. */
     private static int lineOf(IrStmt statement) {
-        return statement.getSource() == null ? 0 : statement.getSource().getStart().getLine();
+        return statement == null ? 0 : lineOf(statement.getSource());
+    }
+
+    private static int lineOf(org.antlr.v4.runtime.ParserRuleContext source) {
+        return source == null ? 0 : source.getStart().getLine();
     }
 
     /** A straight-line fragment performing the given effects in order. */
