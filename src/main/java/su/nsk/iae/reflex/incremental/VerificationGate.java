@@ -172,7 +172,28 @@ public final class VerificationGate {
             }
         }
 
+
         if (kernel.isPresent() && !toBuild.isEmpty()) {
+            Set<String> completed = build(
+                    kernel.get(), destination, program, toBuild,
+                    texts, skeletons, needed, seconds, kernelFound, problems);
+
+            if (store != null) {
+                completed.forEach(name -> {
+                    StringBuilder proved = new StringBuilder();
+                    kernelFound.getOrDefault(name, Map.of()).forEach((lemma, why) -> {
+                        if (why == null) {
+                            proved.append(
+                                    proved.length() == 0 ? "" : " ").append(lemma);
+                        }
+                    });
+                    store.putKernelResult(
+                            fileKeys.get(name), isabelle, proved.toString(), run);
+                });
+            }
+        }
+
+        /*if (kernel.isPresent() && !toBuild.isEmpty()) {
             build(kernel.get(), destination, program, toBuild, texts, skeletons, needed, seconds, kernelFound, problems);
             if (store != null) {
                 toBuild.keySet().forEach(name -> {
@@ -185,7 +206,7 @@ public final class VerificationGate {
                     store.putKernelResult(fileKeys.get(name), isabelle, proved.toString(), run);
                 });
             }
-        }
+        }*/
 
         // What Isabelle made of the parts it was asked about.
         for (Map.Entry<String, Set<String>> entry : needed.entrySet()) {
@@ -235,9 +256,18 @@ public final class VerificationGate {
      * it (null) or why not: each file with only the parts in {@code needed} given their
      * proofs, then, for a file that did not build, those parts one at a time.
      */
-    private static void build(Kernel kernel, Path destination, String program, Map<String, VcFile> files,
-                              Map<String, String> texts, Map<String, String> expected, Map<String, Set<String>> needed,
-                              long seconds, Map<String, Map<String, String>> found, Map<String, String> problems) {
+
+    private static Set<String> build(
+            Kernel kernel, Path destination, String program,
+            Map<String, VcFile> files,
+            Map<String, String> texts,
+            Map<String, String> expected,
+            Map<String, Set<String>> needed,
+            long seconds,
+            Map<String, Map<String, String>> found,
+            Map<String, String> problems) {
+
+        Set<String> completed = new LinkedHashSet<>();
         List<IsabelleRunner.Job> whole = new ArrayList<>();
         files.forEach((name, vc) -> whole.add(new IsabelleRunner.Job(name,
                 ProofReplay.withOnly(texts.get(name), vc, needed.get(name)), expected.get(name), lemmas(vc))));
@@ -248,10 +278,19 @@ public final class VerificationGate {
             IsabelleRunner.Result result = results.get(entry.getKey());
             Map<String, String> lemmas = new LinkedHashMap<>();
             found.put(entry.getKey(), lemmas);
+
             if (result != null && result.built()) {
-                result.proved().forEach((lemma, ok) -> lemmas.put(lemma, ok ? null : result.why().getOrDefault(lemma, "sorry")));
+                result.proved().forEach((lemma, ok) ->
+                        lemmas.put(lemma,
+                                ok ? null : result.why().getOrDefault(lemma, "sorry")));
+                completed.add(entry.getKey());
                 continue;
             }
+
+            /*if (result != null && result.built()) {
+                result.proved().forEach((lemma, ok) -> lemmas.put(lemma, ok ? null : result.why().getOrDefault(lemma, "sorry")));
+                continue;
+            }*/
             problems.put(entry.getKey(), result == null ? "not built" : result.errors());
             VcFile vc = entry.getValue();
             for (VcFile.PartBlock part : vc.parts()) {
@@ -267,18 +306,50 @@ public final class VerificationGate {
             }
         }
         if (split.isEmpty()) {
-            return;
+            return completed;
         }
-        Map<String, IsabelleRunner.Result> parts = kernel.build(destination, program, "check-parts", split, seconds);
+
+        Map<String, IsabelleRunner.Result> parts =
+                kernel.build(destination, program, "check-parts", split, seconds);
+
+        Map<String, Set<String>> splitCompleted = new LinkedHashMap<>();
         for (IsabelleRunner.Job job : split) {
             IsabelleRunner.Result result = parts.get(job.theory());
             String lemma = job.lemmas().get(0);
+            String name = owner.get(job.theory());
+
             if (result != null && result.built()) {
-                found.get(owner.get(job.theory())).put(lemma,
-                        Boolean.TRUE.equals(result.proved().get(lemma)) ? null : result.why().getOrDefault(lemma, "sorry"));
+                splitCompleted
+                        .computeIfAbsent(name, k -> new LinkedHashSet<>())
+                        .add(lemma);
+                found.get(name).put(
+                        lemma,
+                        Boolean.TRUE.equals(result.proved().get(lemma))
+                                ? null
+                                : result.why().getOrDefault(lemma, "sorry"));
             }
         }
+
+        // A file is cacheable when every required part check completed.
+        for (Map.Entry<String, VcFile> entry : files.entrySet()) {
+            String name = entry.getKey();
+
+            if (completed.contains(name)) {
+                continue;
+            }
+            boolean allBuilt = entry.getValue().parts().stream()
+                    .filter(part -> needed.get(name).contains(part.name()))
+                    .allMatch(part -> splitCompleted
+                            .getOrDefault(name, Set.of())
+                            .contains(lemmaOf(part)));
+            if (allBuilt) {
+                completed.add(name);
+            }
+        }
+        return completed;
     }
+
+
 
     private static String lemmaOf(VcFile.PartBlock part) {
         return part.statement().substring("lemma ".length(), part.statement().indexOf(':'));

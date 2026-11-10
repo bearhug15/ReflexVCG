@@ -5,41 +5,8 @@
   </component>
   <component name="ChangeListManager">
     <list default="true" id="31cc603e-4c88-437f-b758-480ac615483d" name="Changes" comment="">
-      <change beforePath="$PROJECT_DIR$/.idea/misc.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/misc.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/CLAUDE.md" beforeDir="false" afterPath="$PROJECT_DIR$/CLAUDE.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/StaticalAnalysis.tex" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/pom.xml" beforeDir="false" afterPath="$PROJECT_DIR$/pom.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/Main.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/Main.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/ReflexVcg.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/ReflexVcg.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/analysis/StaticAnalysis.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/analysis/StaticAnalysis.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/cfg/CfgBuilder.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/cfg/CfgBuilder.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/cfg/CfgNode.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/cfg/CfgNode.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/cfg/PathEnumerator.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/cfg/PathEnumerator.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/preprocess/NormalizationPass.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/preprocess/NormalizationPass.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/smt/SmtDischarger.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/smt/SmtDischarger.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/smt/SmtProgram.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/smt/SmtProgram.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/smt/SmtRenderer.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/smt/SmtRenderer.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/smt/SmtSolver.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/smt/SmtSolver.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/ExtraInvariantGenerator.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/ExtraInvariantGenerator.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/InitialCondition.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/InitialCondition.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/IsabelleRenderer.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/IsabelleRenderer.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/VcWriter.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/VcWriter.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/VerificationCondition.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/vc/VerificationCondition.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/ReflexVcgTest.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/ReflexVcgTest.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/analysis/StaticAnalysisRulesTest.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/analysis/StaticAnalysisRulesTest.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/ann/AnnotatedGenerationTest.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/ann/AnnotatedGenerationTest.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/ann/PalletStationGenerationTest.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/ann/PalletStationGenerationTest.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/ann/WithinExitsGenerationTest.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/ann/WithinExitsGenerationTest.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/cfg/GraphExportTest.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/cfg/GraphExportTest.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/cfg/NewPipelineEndToEndTest.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/cfg/NewPipelineEndToEndTest.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/smt/SmtDischargeTest.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/smt/SmtDischargeTest.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/vc/ExtraInvariantGeneratorTest.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/test/java/su/nsk/iae/reflex/vc/ExtraInvariantGeneratorTest.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/static-analysis.md" beforeDir="false" afterPath="$PROJECT_DIR$/static-analysis.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/tools/check-with-isabelle.sh" beforeDir="false" afterPath="$PROJECT_DIR$/tools/check-with-isabelle.sh" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/tools/export-case-study.sh" beforeDir="false" afterPath="$PROJECT_DIR$/tools/export-case-study.sh" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/tools/palletStation.proofs" beforeDir="false" afterPath="$PROJECT_DIR$/tools/palletStation.proofs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/incremental/VerificationGate.java" beforeDir="false" afterPath="$PROJECT_DIR$/src/main/java/su/nsk/iae/reflex/incremental/VerificationGate.java" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
