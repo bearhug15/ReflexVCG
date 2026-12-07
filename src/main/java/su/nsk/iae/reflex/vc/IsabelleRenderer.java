@@ -218,7 +218,8 @@ public final class IsabelleRenderer {
         if (statement instanceof VcStatement.OpaqueState s) {
             // How many iterations the loop ran is not known, so the state it left behind is
             // constrained only by being a boundary reachable from where it started.
-            return s.target() + ":\"toEnvP " + s.target() + " \\<and> substate "
+            return s.target() + ":\"(" + s.target() + " = " + s.source()
+                    + " \\<or> toLoopP ''" + s.loop() + "'' " + s.target() + ") \\<and> substate "
                     + s.source() + " " + s.target() + "\"";
         }
         if (statement instanceof VcStatement.EmptyState s) {

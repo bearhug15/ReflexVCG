@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import su.nsk.iae.reflex.ReflexVcg;
 import su.nsk.iae.reflex.ann.AnnTranslator;
+import su.nsk.iae.reflex.smt.SmtCache;
 import su.nsk.iae.reflex.smt.SmtDischarger;
 import su.nsk.iae.reflex.smt.SmtSolver;
 import su.nsk.iae.reflex.vc.VcWriter;
@@ -12,6 +13,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -57,6 +59,37 @@ class IncrementalRunTest {
 
     private static String read(Path path) throws IOException {
         return Files.readString(path, StandardCharsets.UTF_8).replace("\r\n", "\n");
+    }
+
+    @Test
+    void oldCoreStoreKeepsTheSameCheckedScriptUnderMultipleIndices(@TempDir Path dir) throws Exception {
+        Path path = dir.resolve("store");
+        String solver = "fixture solver";
+        String hash = Hashing.sha256("checked script");
+        try (var db = DriverManager.getConnection("jdbc:h2:file:" + path.toAbsolutePath(), "sa", "");
+             var sql = db.createStatement()) {
+            sql.execute("CREATE TABLE smt_core (goal VARCHAR(64), core_query VARCHAR(64), prover VARCHAR(64), "
+                    + "hyps VARCHAR, run_id BIGINT, PRIMARY KEY (core_query, prover))");
+            sql.execute("CREATE INDEX smt_core_goal ON smt_core (goal, prover)");
+            try (var insert = db.prepareStatement("INSERT INTO smt_core VALUES ('first', ?, ?, '', 0)")) {
+                insert.setString(1, hash);
+                insert.setString(2, Hashing.prefix(solver, 64));
+                insert.executeUpdate();
+            }
+        }
+
+        var checked = new SmtCache.Core(List.of(), hash);
+        try (var run = IncrementalRun.open(path, "P", "initial", IncrementalRun.Mode.INCREMENTAL)) {
+            var cache = run.cache();
+            assertEquals(List.of(checked), cache.cores("first", solver));
+            cache.recordCore("second", solver, checked);
+        }
+        try (var run = IncrementalRun.open(path, "P", "later", IncrementalRun.Mode.INCREMENTAL)) {
+            var cache = run.cache();
+            assertEquals(List.of(checked), cache.cores("first", solver));
+            assertEquals(List.of(checked), cache.cores("second", solver));
+            assertFalse(cache.coresWithOrigin("second", solver).get(0).currentRun());
+        }
     }
 
     /** C2.3: what changed in a condition is named, with the construct and its line. */

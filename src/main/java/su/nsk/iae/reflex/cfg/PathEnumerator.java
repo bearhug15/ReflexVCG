@@ -13,6 +13,8 @@ import su.nsk.iae.reflex.vc.VerificationCondition;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Objects;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,6 +61,7 @@ public final class PathEnumerator {
     private int emitted;
     private int pruned;
     private AnnTranslator fallbackTranslator;
+    private List<String> enclosingLoops = List.of();
 
     public PathEnumerator(Cfg cfg) {
         this(cfg, null, null);
@@ -173,6 +176,8 @@ public final class PathEnumerator {
         private final List<String> decisions = new ArrayList<>();
         /** Every state named so far, in order, so a read pinned to an earlier one resolves. */
         private final List<String> states = new ArrayList<>(List.of("st0"));
+        /** Saved per statement and per path, never overwritten by a nested statement. */
+        private final Map<CfgNode.StatementEntry, String> statementEntries = new IdentityHashMap<>();
         private int stateIndex;
         private int checks;
         private String current = "st0";
@@ -384,6 +389,8 @@ public final class PathEnumerator {
             String target = builder.next();
             builder.add(new VcStatement.ToEnv(target, builder.current), node);
             builder.current = target;
+        } else if (node instanceof CfgNode.StatementEntry entry) {
+            builder.statementEntries.put(entry, builder.current);
         } else if (node instanceof CfgNode.Check check) {
             annotationCheck(builder, check);
         } else if (node instanceof CfgNode.LoopCut cut) {
@@ -396,7 +403,7 @@ public final class PathEnumerator {
 
     /**
      * An annotation met along the path. Both kinds produce an obligation discharging the
-     * formula where it is written; an {@code assume} additionally lets the rest of the
+     * formula at its check point; an {@code assume} additionally lets the rest of the
      * path rely on it.
      */
     private void annotationCheck(Builder builder, CfgNode.Check check) {
@@ -405,7 +412,10 @@ public final class PathEnumerator {
         }
         Annotation annotation = check.getAnnotation();
         su.nsk.iae.reflex.term.Term state = new su.nsk.iae.reflex.term.Term.Var(builder.current);
-        su.nsk.iae.reflex.term.Term formula = annotations.translateAt(annotation, state, state);
+        su.nsk.iae.reflex.term.Term formula = annotations.translateAt(annotation, state,
+                new su.nsk.iae.reflex.term.Term.Var(check.getEntry() == null ? builder.current
+                        : Objects.requireNonNull(builder.statementEntries.get(check.getEntry()),
+                                "assertion reached without its statement entry")));
 
         VerificationCondition obligation = builder.main.copy();
         obligation.setKind(annotation.getKind() == Annotation.Kind.ASSUME
@@ -459,7 +469,33 @@ public final class PathEnumerator {
 
         // Past the loop.
         su.nsk.iae.reflex.term.Term after = new su.nsk.iae.reflex.term.Term.Var(afterLoop);
-        builder.add(new VcStatement.OpaqueState(afterLoop, builder.current), cut);
+        builder.add(new VcStatement.OpaqueState(afterLoop, builder.current, name), cut);
+        if (cut.getCondition() != null) {
+            builder.add(new VcStatement.Assumption(afterLoop + "_zero_iterations",
+                    su.nsk.iae.reflex.term.Terms.implication(
+                            new su.nsk.iae.reflex.term.Term.Expr(negated(cut.getCondition()), builder.current,
+                                    new IsabelleRenderer().renderExpression(negated(cut.getCondition()), builder.current)),
+                            new su.nsk.iae.reflex.term.Term.Infix("=", after, preLoop))), cut);
+        }
+        // An opaque loop can contain its own and nested iterations, but no cycle
+        // boundary or iteration end belonging to an enclosing loop.
+        var point = new su.nsk.iae.reflex.term.Term.Var("loop_point");
+        List<su.nsk.iae.reflex.term.Term> excluded = new ArrayList<>();
+        excluded.add(new su.nsk.iae.reflex.term.Term.Prefix("\\<not>",
+                su.nsk.iae.reflex.term.Terms.toEnvP(point)));
+        for (String outer : enclosingLoops) {
+            excluded.add(new su.nsk.iae.reflex.term.Term.Prefix("\\<not>",
+                    new su.nsk.iae.reflex.term.Term.App("toLoopP", List.of(
+                            new su.nsk.iae.reflex.term.Term.Quoted(outer), point))));
+        }
+        builder.add(new VcStatement.Assumption(afterLoop + "_history",
+                su.nsk.iae.reflex.term.Terms.forall(point,
+                        su.nsk.iae.reflex.term.Terms.implication(
+                                su.nsk.iae.reflex.term.Terms.conjunction(List.of(
+                                        su.nsk.iae.reflex.term.Terms.substate(preLoop, point),
+                                        su.nsk.iae.reflex.term.Terms.substate(point, after),
+                                        new su.nsk.iae.reflex.term.Term.Infix("\\<noteq>", point, preLoop))),
+                                su.nsk.iae.reflex.term.Terms.conjunction(excluded)))), cut);
         builder.add(new VcStatement.Assumption(afterLoop + "_invariant",
                 translator.loopInvariantUpTo(name, preLoop, after)), cut);
         su.nsk.iae.reflex.term.Term frame = frameOf(cut.getFrame(), preLoop, after);
@@ -486,7 +522,7 @@ public final class PathEnumerator {
             return;
         }
         su.nsk.iae.reflex.term.Term owed = annotations.translateExit(
-                cut.getInvariant(), after, AnnTranslator.Scale.FOR, null, null, preLoop);
+                cut.getInvariant(), after, AnnTranslator.Scale.FOR, null, null, preLoop, cut.getInvariantName());
         if (owed == null) {
             return;
         }
@@ -643,16 +679,20 @@ public final class PathEnumerator {
         Cfg bodyGraph = new Cfg(cut.getBodyEntry(), null, cfg.getProgram());
         // No pruning inside the body: the analysis reasons about whole cycles.
         String inBody = "IN:" + cut.getId();
-        new PathEnumerator(bodyGraph, null, annotations, loopHypotheses(cut, name), scaleInvariants, inBody)
-                .forEach(bodyPath -> {
+        PathEnumerator body = new PathEnumerator(bodyGraph, null, annotations,
+                loopHypotheses(cut, name), scaleInvariants, inBody);
+        body.enclosingLoops = new ArrayList<>(enclosingLoops);
+        body.enclosingLoops.add(name);
+        body.forEach(bodyPath -> {
             if (bodyPath.getKind() != VerificationCondition.Kind.MAIN) {
                 // An annotation or a nested loop inside the body keeps its own obligation,
                 // less the global invariant every path starts with - see loopHypotheses.
                 conditions.add(withoutGlobalInvariant(bodyPath));
                 return;
             }
-            su.nsk.iae.reflex.term.Term afterIteration = su.nsk.iae.reflex.term.Terms.toEnv(
-                    new su.nsk.iae.reflex.term.Term.Var(lastStateOf(bodyPath)));
+            su.nsk.iae.reflex.term.Term afterIteration = new su.nsk.iae.reflex.term.Term.App("toLoop", List.of(
+                    new su.nsk.iae.reflex.term.Term.Var(lastStateOf(bodyPath)),
+                    new su.nsk.iae.reflex.term.Term.Quoted(name)));
 
             VerificationCondition preserved = withoutGlobalInvariant(bodyPath);
             preserved.setKind(VerificationCondition.Kind.LOOP_PRESERVED);
@@ -730,7 +770,7 @@ public final class PathEnumerator {
         hypotheses.add(new VcStatement.Assumption("st0_constants",
                 new su.nsk.iae.reflex.term.Term.App("constants", List.of(bodyStart))));
         hypotheses.add(new VcStatement.Assumption("st0_boundary",
-                translator().loopBoundary(entry, bodyStart)));
+                translator().loopBoundary(name, entry, bodyStart)));
         hypotheses.add(new VcStatement.Assumption("loop_invariant",
                 translator().loopInvariantUpTo(name, entry, bodyStart)));
         if (cut.getCondition() != null) {

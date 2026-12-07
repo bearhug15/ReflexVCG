@@ -21,17 +21,21 @@ begin
    window as functions of the window's start too, since timer measures from there. Durations
    are counted in boundaries and multiplied by u: the clock outside a loop, one inside. *)
 
-datatype scale = Env | Loop state
+datatype scale = Env | Loop state string
 
 fun boundary :: "scale \<Rightarrow> state \<Rightarrow> bool" where
   "boundary Env s = toEnvP s"
-| "boundary (Loop t0) s = (s = t0 \<or> toEnvP s)"
+| "boundary (Loop t0 k) s = (s = t0 \<or> toLoopP k s)"
 
 (* Where history begins. emptyState is below every state, so for the program's scale it
    bounds nothing. *)
 fun floorOf :: "scale \<Rightarrow> state" where
   "floorOf Env = emptyState"
-| "floorOf (Loop t0) = t0"
+| "floorOf (Loop t0 k) = t0"
+
+fun scaleNum :: "scale \<Rightarrow> state \<Rightarrow> state \<Rightarrow> nat" where
+  "scaleNum Env a b = toEnvNum a b"
+| "scaleNum (Loop t0 k) a b = toLoopNum k a b"
 
 (* a is the nearest boundary strictly before b. *)
 definition Adj :: "scale \<Rightarrow> state \<Rightarrow> state \<Rightarrow> bool" where
@@ -61,16 +65,16 @@ definition On :: "scale \<Rightarrow> state \<Rightarrow> (state \<Rightarrow> b
 
 (* cooldown(P, T): P held at some boundary less than T ago. *)
 definition Cooldown :: "scale \<Rightarrow> nat \<Rightarrow> state \<Rightarrow> (state \<Rightarrow> bool) \<Rightarrow> nat \<Rightarrow> state \<Rightarrow> bool" where
-  "Cooldown c u w0 P T s \<equiv> \<exists>r. (((substate w0 r \<and> substate r s) \<and> boundary c r) \<and> P r) \<and> toEnvNum r s * u < T"
+  "Cooldown c u w0 P T s \<equiv> \<exists>r. (((substate w0 r \<and> substate r s) \<and> boundary c r) \<and> P r) \<and> scaleNum c r s * u < T"
 
 (* within(T, P) inside a window opened at w: P has held in it, or there is still time. *)
 definition Within :: "scale \<Rightarrow> nat \<Rightarrow> state \<Rightarrow> (state \<Rightarrow> bool) \<Rightarrow> nat \<Rightarrow> state \<Rightarrow> bool" where
-  "Within c u w P T s \<equiv> (\<exists>r. ((substate w r \<and> substate r s) \<and> boundary c r) \<and> P r) \<or> toEnvNum w s * u < T"
+  "Within c u w P T s \<equiv> (\<exists>r. ((substate w r \<and> substate r s) \<and> boundary c r) \<and> P r) \<or> scaleNum c w s * u < T"
 
 (* within(P, T, F): during(P, F, \<not>timer(T)) - once P has held, F comes before T is up. *)
 definition WithinSince :: "scale \<Rightarrow> nat \<Rightarrow> state \<Rightarrow> (state \<Rightarrow> bool) \<Rightarrow> nat
                            \<Rightarrow> (state \<Rightarrow> state \<Rightarrow> bool) \<Rightarrow> state \<Rightarrow> bool" where
-  "WithinSince c u w0 P T F s \<equiv> During c w0 P F (\<lambda>w r. \<not> (toEnvNum w r * u \<ge> T)) s"
+  "WithinSince c u w0 P T F s \<equiv> During c w0 P F (\<lambda>w r. \<not> (scaleNum c w r * u \<ge> T)) s"
 
 (* scope(prev) and scope(past(P)): the state they read an expression in. *)
 definition PrevState :: "scale \<Rightarrow> state \<Rightarrow> state" where
@@ -97,6 +101,8 @@ next
   case (setPstate s p q) then show ?case by (cases "s = emptyState") auto
 next
   case (reset s p) then show ?case by (cases "s = emptyState") auto
+next
+  case (toLoop s k) then show ?case by (cases "s = emptyState") auto
 qed
 
 lemma predEnv_neq: "toEnvP s \<Longrightarrow> predEnv s \<noteq> s"

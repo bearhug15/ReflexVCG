@@ -128,8 +128,8 @@ public final class StaticAnalysis {
      * its own state, or by a process dispatched before it starting it - with no loop passed
      * since, and the duration is a known positive number. A duration held in a variable could
      * be zero, and so could a constant one, in which case the timeout elapses even at local
-     * time zero. A loop lets time pass in the model the conditions are stated in: each
-     * iteration ends in an environment step.
+     * time zero. At a loop cut the analysis conservatively forgets this knowledge; loop
+     * iterations themselves use toLoop and do not advance local time.
      */
     public boolean allowsTimeout(PathState path, String process, boolean exceeded, TimeRef duration) {
         if (!exceeded) {

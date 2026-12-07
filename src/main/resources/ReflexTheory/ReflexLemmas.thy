@@ -67,6 +67,17 @@ proof(induction s3)
       assume "s2 \<noteq> reset s3 p"
       with 1 reset.IH show ?case by auto
     qed
+next
+    case (toLoop s3 p)
+    assume 1: "substate s1 s2 \<and> substate s2 (toLoop s3 p)"
+    show ?case
+    proof(cases)
+      assume "s2 = toLoop s3 p"
+      with 1 show ?case by auto
+    next
+      assume "s2 \<noteq> toLoop s3 p"
+      with 1 toLoop.IH show ?case by auto
+    qed
   qed
 
 
@@ -158,6 +169,25 @@ and 4: "substate (reset s2 p) s1" ..
       using substate_refl by auto
     with 5 reset.IH have "reset s2 p = s2" by auto
     with 3 4 reset.IH show ?case by auto
+  qed
+next
+  case (toLoop s2 p)
+    assume 1: "substate s1 (toLoop s2 p) \<and> substate (toLoop s2 p) s1"
+  show ?case
+  proof(cases)
+    assume "s1 = toLoop s2 p"
+    thus ?case by assumption
+  next
+    assume 2: "s1 \<noteq> toLoop s2 p"
+    from 1 obtain 3: "substate s1 (toLoop s2 p)" 
+and 4: "substate (toLoop s2 p) s1" ..
+    from 2 3 have "substate s1 s2" by simp
+    with 4 substate_trans 
+    have 5: "substate (toLoop s2 p) s2" by blast
+    have "substate s2 (toLoop s2 p)" 
+      using substate_refl by auto
+    with 5 toLoop.IH have "toLoop s2 p = s2" by auto
+    with 3 4 toLoop.IH show ?case by auto
   qed
 qed
 
@@ -262,6 +292,9 @@ next
 next
   case (reset s x2a)
   then show ?case by auto
+next
+  case (toLoop s x2a)
+  then show ?case by auto
 qed
 
 lemma predEnvPI: "\<not> toEnvP s \<and>
@@ -323,6 +356,18 @@ proof(cases)
 assume "toEnvNum  emptyState (reset s p) > 1"
   hence "toEnvNum emptyState s > 1" by auto
   with 1 reset.IH show ?case by auto
+qed
+next
+  case (toLoop s p)
+  then show ?case 
+proof(cases)
+    assume "toEnvP s"
+    thus ?case by auto
+  next
+    assume 1: "\<not> toEnvP s"
+assume "toEnvNum  emptyState (toLoop s p) > 1"
+  hence "toEnvNum emptyState s > 1" by auto
+  with 1 toLoop.IH show ?case by auto
 qed
 qed
 
@@ -446,6 +491,27 @@ lemma toEnvNum3: "substate s1 s2 \<and> substate s2 s3
         with 1 2 reset.IH show?case by auto
       qed
     qed
+next
+    case (toLoop s3 p)
+    then show ?case 
+    proof(cases)
+      assume "s2= toLoop s3 p"
+      thus ?case by auto
+    next
+      assume 1: "s2 \<noteq> toLoop s3 p"
+      assume 2:  "substate s1 s2 \<and> substate s2 (toLoop s3 p)"
+      with 1 have "substate s2 s3" by simp
+      show ?case
+      proof(cases)
+        assume "s1 = toLoop s3 p"
+        with 2 substate_asym[of "(toLoop s3 p)" s2]
+        have "toLoop s3 p = s2" by auto
+        with 1 show ?case by auto
+      next
+        assume "s1 \<noteq> (toLoop s3 p)"
+        with 1 2 toLoop.IH show?case by auto
+      qed
+    qed
   qed
 
 
@@ -512,6 +578,9 @@ next
   then show ?thesis by auto
 next
   case (reset x81 x82)
+  then show ?thesis by auto
+next
+  case (toLoop x81 x82)
   then show ?thesis by auto
 qed
 

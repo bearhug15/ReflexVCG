@@ -10,12 +10,15 @@
 ; Each operator is declared and given its definition as an axiom triggered by the operator
 ; applied: the solver unfolds an operator where it meets one, rather than everywhere.
 
-(declare-datatypes ((Scale 0)) (((Env) (Loop (loopEntry State)))))
+(declare-datatypes ((Scale 0)) (((Env) (Loop (loopEntry State) (loopName String)))))
 
 (define-fun boundary ((c Scale) (s State)) Bool
-  (match c ((Env (toEnvP s)) ((Loop t0) (or (= s t0) (toEnvP s))))))
+  (match c ((Env (toEnvP s)) ((Loop t0 k) (or (= s t0) (toLoopP k s))))))
 (define-fun floorOf ((c Scale)) State
-  (match c ((Env emptyState) ((Loop t0) t0))))
+  (match c ((Env emptyState) ((Loop t0 k) t0))))
+
+(define-fun scaleNum ((c Scale) (a State) (b State)) Int
+  (match c ((Env (toEnvNum a b)) ((Loop t0 k) (toLoopNum k a b)))))
 
 (declare-sort Pred1 0)
 (declare-sort Pred2 0)
@@ -64,14 +67,14 @@
 (assert (forall ((c Scale) (u Int) (w0 State) (P Pred1) (T Int) (s State))
   (! (= (Cooldown c u w0 P T s)
         (exists ((r State)) (and (substate w0 r) (substate r s) (boundary c r) (holds1 P r)
-                                 (< (* (toEnvNum r s) u) T))))
+                                 (< (* (scaleNum c r s) u) T))))
      :pattern ((Cooldown c u w0 P T s)))))
 
 (declare-fun Within (Scale Int State Pred1 Int State) Bool)
 (assert (forall ((c Scale) (u Int) (w State) (P Pred1) (T Int) (s State))
   (! (= (Within c u w P T s)
         (or (exists ((r State)) (and (substate w r) (substate r s) (boundary c r) (holds1 P r)))
-            (< (* (toEnvNum w s) u) T)))
+            (< (* (scaleNum c w s) u) T)))
      :pattern ((Within c u w P T s)))))
 
 ; within(P, T, F) = during(P, F, not timer(T)), written out as During's definition.
@@ -83,7 +86,7 @@
               (=> (forall ((r2 State)) (=> (and (substate r1 r2) (not (= r1 r2)) (substate r2 s) (boundary c r2))
                                            (not (holds2 F r1 r2))))
                   (forall ((r3 State)) (=> (and (substate r1 r3) (substate r3 s) (boundary c r3))
-                                           (not (>= (* (toEnvNum r1 r3) u) T))))))))
+                                           (not (>= (* (scaleNum c r1 r3) u) T))))))))
      :pattern ((WithinSince c u w0 P T F s)))))
 
 ; SOME, as for every choice: a witness whenever there is one.

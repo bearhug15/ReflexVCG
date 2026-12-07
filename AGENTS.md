@@ -152,8 +152,10 @@ exactly one place, at the very end.
   renders one.
   - `assume` — an obligation proving it (`ASSUME<n>.thy`), *and* an intermediate assumption in every
     main condition that passes it.
-  - `assert` — the same obligation (`ASSERT<n>.thy`), and nothing else. Both kinds are stated where
-    they are written, in front of the statement they annotate; the only difference is that assumption.
+  - `assert` — the same obligation (`ASSERT<n>.thy`), and nothing else. An assert is checked after
+    its statement; `scope(pre)` reads the statement entry.
+    Each assertion is linked to its own CFG entry marker, including nested statements.
+    Assumes are checked before the statement and remain available along the path.
   - `invariant` on the program, a process or a state — conjoined into `inv` in `Requirements.thy`, so
     every condition carries it without restating it. The scope decides the guard: none for a program,
     "not stopped and not in error" for a process, "in that state" for a state.
@@ -475,25 +477,14 @@ exactly one place, at the very end.
   `stable` and `cooldown` counting boundaries through `toEnvNum` — but no generated lemma has been
   put to a prover, so the shapes are only as good as `reflex-al-vc-generation-spec.md` and
   `ReflexBase.thy`.
-- **A loop has no boundary constructor of its own, and nested loops need one.** The specification
-  gives each `for` a fresh `toLoop`/`toLoopP` pair, whose axiom makes the entry state a boundary of
-  that scale. `ReflexBase.thy` has no such pair, so the loop scale is expressed with what is there:
-  an iteration ends in a `toEnv`, and the entry state is named explicitly, `(s = t0 \<or> toEnvP s)`.
+- **Loop boundaries are separate from cycles.** `toLoop s name` ends an iteration of
+  the named loop; `toLoopP` and `toLoopNum` select and count only its markers. The entry
+  is also a boundary. Opaque cuts exclude new cycle and enclosing-loop boundaries from
+  their history and preserve the entry when the initial condition is false.
+  `tools/check-loop-boundaries.sh` rebuilds the existing theories and checks scale separation
+  and zero iterations without `sorry`. The historical `LOOPSTEP47` proof still needs a
+  structured proof; the automated tactic used during this change timed out.
 
-  For a single loop that is sound. For a loop inside a loop it is not, and `palletStation`'s
-  `LOOPSTEP47` is the witness: the inner loop's exit state is opaque and declared `toEnvP`, which
-  makes it a boundary of the *outer* loop's run as well, so the outer invariant is demanded there -
-  half-way through an outer iteration, where `placed = r*COLS + COLS` and the invariant says
-  `placed = r*COLS`. Proved against Isabelle: with the conclusion restricted to the iteration's end
-  the step goes through automatically, and restricted to the inner loop's exit state it is not
-  provable. One `toEnvP` cannot tell an inner loop's boundary from an outer one's. Adding the pair
-  properly means a constructor on the `state` datatype and a case in every `primrec` over it.
-- **An `assert` is stated before its statement; the specification (§5.3) states it after.** The
-  pipeline puts both `assume` and `assert` in front of the statement they annotate and passes that
-  state to `AnnTranslator.translateAt` as both the point and the pre-state, so `scope(pre)` reads
-  the check's own state - consistent with §3.10, but it means `x > x.scope(pre)` on an `assert`
-  can never hold. The translator keeps the two apart (`AnnTranslatorTest` exercises it); moving
-  asserts after their statement is a `CfgBuilder.withChecks` change.
 - **Spec §5's `Exits`/`Lemma-Exit` is not generated.** The path past a loop assumes the invariant and
   the negated condition of an opaque state; that such a state exists is what the variant conditions
   are for, but nothing yet states the lemma tying them together.

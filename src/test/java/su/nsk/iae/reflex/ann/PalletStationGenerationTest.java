@@ -130,7 +130,7 @@ class PalletStationGenerationTest {
             // Each path carries its own branch guard, and ends in a state of its own.
             assertTrue(decrease.contains("st0_condition_1:"), decrease);
             assertTrue(decrease.contains("lemma condition: \"(((theInt (getVarVal st0 ''#BAY_COUNT'' [])) "
-                    + "- (theInt (getVarVal st0 ''#i'' []))) > ((theInt (getVarVal (toEnv st"),
+                    + "- (theInt (getVarVal st0 ''#i'' []))) > ((theInt (getVarVal (toLoop st"),
                     decrease);
         }
     }
@@ -151,7 +151,11 @@ class PalletStationGenerationTest {
 
         // The outer step sees the inner loop as opaque: only its invariant and its exit.
         String outerStep = theOne(noted("loop invariant preserved, loopInv_Palletiser_packing_0"), "outer loop step");
-        assertTrue(outerStep.contains("st2:\"toEnvP st2 \\<and> substate st1 st2\""), outerStep);
+        assertTrue(outerStep.contains("st2:\"(st2 = st1 \\<or> toLoopP ''loopInv_Palletiser_packing_1'' st2) \\<and> substate st1 st2\""), outerStep);
+        assertTrue(outerStep.contains("st2_history:"), outerStep);
+        assertTrue(outerStep.contains("(\\<not> (toLoopP ''loopInv_Palletiser_packing_0'' loop_point))"), outerStep);
+        assertTrue(outerStep.contains("(\\<not> (toEnvP loop_point))"), outerStep);
+        assertTrue(outerStep.contains("st2_zero_iterations:"), outerStep);
         assertTrue(outerStep.contains("(loopInv_Palletiser_packing_1 st1 sa"), outerStep);
         assertTrue(outerStep.contains("st2_condition_1:\"(\\<not> ((theInt (getVarVal st2 ''#c'' []))"),
                 outerStep);
@@ -161,8 +165,11 @@ class PalletStationGenerationTest {
     @Test
     void anIterationStartsAtABoundaryOfItsRun() {
         for (String step : ofKind("LOOPSTEP")) {
+            String loop = step.substring(step.indexOf("loop invariant preserved, ")
+                    + "loop invariant preserved, ".length()).split(" ")[0];
+            assertTrue(step.contains("toLoopP ''" + loop + "'' st0"), step);
             assertTrue(step.contains(
-                    "st0_boundary:\"((substate t0 st0) \\<and> ((st0 = t0) \\<or> (toEnvP st0)))\""),
+                    "st0_boundary:\"((substate t0 st0) \\<and> ((st0 = t0) \\<or> (toLoopP ''loopInv_Palletiser_"),
                     step);
         }
     }
@@ -188,7 +195,7 @@ class PalletStationGenerationTest {
 
         String asserts = String.join("\n", ofKind("ASSERT"));
         // previously and next: the adjacent boundary either side
-        assertTrue(asserts.contains("(sa1 \\<noteq> st5)) \\<and> (toEnvP sa1))"), asserts);
+        assertTrue(java.util.regex.Pattern.compile("\\((sa[0-9]+) \\\\<noteq> st[0-9]+\\)\\) \\\\<and> \\(toEnvP \\1\\)\\)").matcher(asserts).find(), asserts);
         assertTrue(asserts.contains("[assert: next(in(Palletiser, scanning))]"), asserts);
         // scope(prev) and scope(past): a chosen state, read as a term
         assertTrue(asserts.contains("(getVarVal (SOME sa"), asserts);

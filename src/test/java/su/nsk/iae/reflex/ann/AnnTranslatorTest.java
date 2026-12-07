@@ -367,7 +367,7 @@ class AnnTranslatorTest {
         assertTrue(rendered.contains("''#a''"), rendered);
         // The state the loop was entered at counts as a boundary of the run: an iteration
         // ends in a toEnv, but the entry is mid-cycle and carries no marker of its own.
-        assertTrue(rendered.contains("(sa1 = t0) \\<or> (toEnvP sa1)"), rendered);
+        assertTrue(rendered.contains("(sa1 = t0) \\<or> (toLoopP ''loop'' sa1)"), rendered);
     }
 
     /** Outside a loop history has no lower bound, so nothing bounds the search below. */
@@ -426,7 +426,7 @@ class AnnTranslatorTest {
         AnnTranslator translator = new AnnTranslator(100, AnnTranslator.TemporalStyle.EXPLICIT);
         String rendered = renderer.render(translator.translateLoopInvariant(
                 annotation, new Term.Var("t0"), STATE));
-        assertTrue(rendered.startsWith("(Once (Loop t0) (\\<lambda>"), rendered);
+        assertTrue(rendered.startsWith("(Once (Loop t0 ''loop'') (\\<lambda>"), rendered);
     }
 
     /** The invariant wrap is an operator too: the scope and the body as conditions. */
@@ -542,7 +542,7 @@ class AnnTranslatorTest {
         String rendered = renderer.render(translator.translateExit(annotation, STATE,
                 AnnTranslator.Scale.FOR, null, null, new Term.Var("t0")));
         assertTrue(rendered.contains("(substate t0 sa0)"), rendered);
-        assertTrue(rendered.contains("(toEnvNum sa0 s) < 3"), rendered);
+        assertTrue(rendered.contains("(toLoopNum ''loop'' sa0 s) < 3"), rendered);
         assertFalse(rendered.contains("* 100"), rendered);
         assertFalse(rendered.contains("getPstate"), rendered);
     }

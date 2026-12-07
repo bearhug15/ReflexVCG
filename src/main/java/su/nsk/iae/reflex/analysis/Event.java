@@ -40,9 +40,9 @@ public sealed interface Event {
     }
 
     /**
-     * The path passed a loop. Each iteration ends in an environment step in the model the
-     * conditions are stated in, and the state past the loop is opaque, so local time may have
-     * grown: a reset before the loop no longer says it is zero.
+     * The path passed an opaque loop cut. The analysis conservatively forgets known-zero
+     * timers here. The name is historical: iterations end in toLoop, which does not advance
+     * local time. Retaining this event can keep extra paths, not discard feasible ones.
      */
     record TimePassed() implements Event {
     }

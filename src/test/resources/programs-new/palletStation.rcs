@@ -66,7 +66,7 @@ program PalletStation {
 			if (startBtn) {
 				scanned = 0;
 				// scope(pre) names the state before the statement this is written on. An
-				// assert is stated there too, so here both sides read the same state.
+				// assert is stated after it, with scope(pre) retaining that entry state.
 				//[assert: scanned <= scanned.scope(pre) + BAY_COUNT]
 				//[assert: next(in(Palletiser, scanning))]
 				set state scanning;

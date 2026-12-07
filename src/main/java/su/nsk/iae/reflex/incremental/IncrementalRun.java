@@ -136,9 +136,14 @@ public final class IncrementalRun implements AutoCloseable {
         return new SmtCache() {
             @Override
             public Optional<Cached> lookup(String query, String solver) {
+                return lookupWithOrigin(query, solver).map(Stored::value);
+            }
+
+            @Override
+            public Optional<Stored<Cached>> lookupWithOrigin(String query, String solver) {
                 return store.answer(Hashing.sha256(query), Hashing.prefix(solver, 64))
-                        .map(a -> new Cached(SmtSolver.Verdict.valueOf(a.verdict()), a.timeoutMillis(),
-                                a.core() == null ? "" : a.core()));
+                        .map(a -> new Stored<>(new Cached(SmtSolver.Verdict.valueOf(a.verdict()),
+                                a.timeoutMillis(), a.core() == null ? "" : a.core()), a.run() == run));
             }
 
             @Override
@@ -154,8 +159,14 @@ public final class IncrementalRun implements AutoCloseable {
 
             @Override
             public List<Core> cores(String index, String solver) {
+                return coresWithOrigin(index, solver).stream().map(Stored::value).toList();
+            }
+
+            @Override
+            public List<Stored<Core>> coresWithOrigin(String index, String solver) {
                 return store.coresFor(index, Hashing.prefix(solver, 64)).stream()
-                        .map(c -> new Core(List.of(c.hypotheses().split(" ")), c.coreQuery()))
+                        .map(c -> new Stored<>(new Core(c.hypotheses().isEmpty() ? List.of() : List.of(c.hypotheses().split(" ")),
+                                c.coreQuery()), c.run() == run))
                         .toList();
             }
 

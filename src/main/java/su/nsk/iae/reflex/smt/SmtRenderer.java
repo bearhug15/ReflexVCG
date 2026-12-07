@@ -52,13 +52,18 @@ final class SmtRenderer {
     private static final Map<String, int[]> STATE_ARGUMENTS = new HashMap<>();
 
     static {
-        for (String f : List.of("theBool", "toEnvP", "substate", "constants", "inv", "extraInv")) {
+        for (String f : List.of("theBool", "toLoopP", "toEnvP", "substate", "constants", "inv", "extraInv")) {
             FUNCTIONS.put(f, Sort.BOOL);
         }
         FUNCTIONS.put("theInt", Sort.INT);
         FUNCTIONS.put("theNat", Sort.NAT);
         FUNCTIONS.put("theReal", Sort.REAL);
         FUNCTIONS.put("toEnvNum", Sort.NAT);
+        FUNCTIONS.put("toLoopNum", Sort.NAT);
+        FUNCTIONS.put("toLoop", Sort.STATE);
+        STATE_ARGUMENTS.put("toLoop", new int[]{0});
+        STATE_ARGUMENTS.put("toLoopP", new int[]{1});
+        STATE_ARGUMENTS.put("toLoopNum", new int[]{1, 2});
         FUNCTIONS.put("ltime", Sort.NAT);
         FUNCTIONS.put("getPstate", Sort.STRING);
         for (String f : List.of("getVarVal", "ValBool", "ValInt", "ValNat", "ValReal")) {
@@ -841,7 +846,13 @@ final class SmtRenderer {
 
     /** An expression's value as a {@code Val}, in the constructor its type maps onto. */
     String value(IrExpr expr, IrType type, String state) {
-        return "(" + constructor(type) + " " + expression(expr, state) + ")";
+        String rendered = expression(expr, state);
+        Sort actual = sortOf(expr.getResultType());
+        if (sortOf(type) == Sort.REAL && (actual == Sort.INT || actual == Sort.NAT)) {
+            // Integer literals can take their type from the declaration, but ValReal needs a Real argument.
+            rendered = "(to_real " + rendered + ")";
+        }
+        return "(" + constructor(type) + " " + rendered + ")";
     }
 
     private String binary(IrExpr.Binary binary, String state) {

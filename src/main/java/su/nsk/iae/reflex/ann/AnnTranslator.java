@@ -66,6 +66,7 @@ public final class AnnTranslator {
     private Term state;
     private Term windowStart;
     private Term floor;
+    private String loopName = "loop";
     private Term preOpState;
     private Scale scale = Scale.NONE;
     private String process;
@@ -155,6 +156,11 @@ public final class AnnTranslator {
      * invariant could be satisfied by an iteration of a previous run.
      */
     public Term translateLoopInvariant(Annotation annotation, Term entry, Term at) {
+        return translateLoopInvariant(annotation, entry, at, "loop");
+    }
+
+    public Term translateLoopInvariant(Annotation annotation, Term entry, Term at, String name) {
+        loopName = name;
         if (annotation.isForeignLanguage()) {
             return new Term.Raw(annotation.getText());
         }
@@ -201,6 +207,12 @@ public final class AnnTranslator {
      */
     public Term translateExit(Annotation annotation, Term at, Scale invariantScale,
                               String owningProcess, String owningState, Term entry) {
+        return translateExit(annotation, at, invariantScale, owningProcess, owningState, entry, "loop");
+    }
+
+    public Term translateExit(Annotation annotation, Term at, Scale invariantScale,
+                              String owningProcess, String owningState, Term entry, String name) {
+        loopName = name;
         if (annotation.isForeignLanguage() || annotation.getBody() == null) {
             return null;
         }
@@ -448,6 +460,7 @@ public final class AnnTranslator {
      * about the same run.
      */
     public Term loopInvariantUpTo(String name, Term entry, Term upTo) {
+        loopName = name;
         Term bound = freshState();
         return Terms.forall(bound, Terms.implication(
                 Terms.conjunction(List.of(Terms.substate(entry, bound),
@@ -463,6 +476,11 @@ public final class AnnTranslator {
      * not be applied to that state at all.
      */
     public Term loopBoundary(Term entry, Term at) {
+        return loopBoundary("loop", entry, at);
+    }
+
+    public Term loopBoundary(String name, Term entry, Term at) {
+        loopName = name;
         return Terms.conjunction(List.of(Terms.substate(entry, at), boundaryOf(at, entry)));
     }
 
@@ -575,19 +593,19 @@ public final class AnnTranslator {
      * The boundaries of a loop's run are the state it was entered at and the end of each
      * iteration; everywhere else they are the boundaries between cycles.
      *
-     * <p>An iteration ends in a {@code toEnv}, so within a run those are what
-     * {@code toEnvP} picks out - but the state the loop was entered at is mid-cycle and
+     * <p>An iteration ends in a {@code toLoop} tagged with this loop's name; neither
+     * an inner loop nor a cycle ends its iteration. The entry is mid-cycle and
      * carries no marker, and a run has to count from somewhere. Naming it is what makes
      * {@code once} at the entry of a loop mean "here", rather than a claim about an
      * iteration that has not happened.
      *
      * @param entry the state a loop run began at, or null outside a loop
      */
-    private static Term boundaryOf(Term state, Term entry) {
+    private Term boundaryOf(Term state, Term entry) {
         if (entry == null) {
             return Terms.toEnvP(state);
         }
-        return Terms.disjunction(List.of(new Term.Infix("=", state, entry), Terms.toEnvP(state)));
+        return Terms.disjunction(List.of(new Term.Infix("=", state, entry), new Term.App("toLoopP", List.of(new Term.Quoted(loopName), state))));
     }
 
     /**
@@ -1012,7 +1030,9 @@ public final class AnnTranslator {
      * in directly.
      */
     private Term elapsed(Term from, Term to) {
-        Term count = Terms.toEnvNum(from, to);
+        Term count = scale == Scale.FOR
+                ? new Term.App("toLoopNum", List.of(new Term.Quoted(loopName), from, to))
+                : Terms.toEnvNum(from, to);
         return scale == Scale.FOR ? count : new Term.Infix("*", count, clock);
     }
 
@@ -1057,7 +1077,7 @@ public final class AnnTranslator {
 
     /** The scale history is read on: the program's cycles, or the run of a loop from its entry. */
     private Term scaleTerm() {
-        return scale == Scale.FOR && floor != null ? new Term.App("Loop", List.of(floor)) : new Term.Var("Env");
+        return scale == Scale.FOR && floor != null ? new Term.App("Loop", List.of(floor, new Term.Quoted(loopName))) : new Term.Var("Env");
     }
 
     /** What one boundary counts for in a duration: the clock outside a loop, one inside. */

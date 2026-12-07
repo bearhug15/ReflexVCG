@@ -166,21 +166,16 @@ final class Machine {
             state = state.toEnv();
             atBoundary.accept(state);
         } else if (node instanceof CfgNode.LoopCut cut) {
-            // Each iteration ends in an environment step, which the model makes a boundary.
+            // Iterations mark their own loop; they neither read hardware nor advance time.
             int iterations = 0;
             while (cut.getCondition() == null || (Boolean) evaluate(cut.getCondition(), state)) {
                 loopDepth++;
                 run(cut.getBodyEntry(), atBoundary);
                 loopDepth--;
-                state = state.toEnv();
-                atBoundary.accept(state);
+                state = state.toLoop(cut.getInvariantName());
                 if (++iterations > MAX_ITERATIONS) {
                     throw new IllegalStateException("a loop ran more than " + MAX_ITERATIONS + " times");
                 }
-            }
-            if (iterations == 0) {
-                state = state.toEnv();
-                atBoundary.accept(state);
             }
         } else if (node instanceof CfgNode.Unsupported unsupported) {
             throw new UnsupportedOperationException(unsupported.getConstruct());

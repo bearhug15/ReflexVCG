@@ -18,7 +18,7 @@ import java.util.Map;
  */
 final class History {
 
-    enum Kind { EMPTY, SET_VAR, TO_ENV, SET_PSTATE, RESET }
+    enum Kind { EMPTY, SET_VAR, TO_ENV, SET_PSTATE, RESET, TO_LOOP }
 
     /** A state of the run: everything up to and including position {@code position}. */
     final class Node {
@@ -64,6 +64,10 @@ final class History {
 
         Node toEnv() {
             return append(Kind.TO_ENV, null, null, null);
+        }
+
+        Node toLoop(String loop) {
+            return append(Kind.TO_LOOP, loop, null, null);
         }
 
         private Node append(Kind kind, String name, Val value, String target) {

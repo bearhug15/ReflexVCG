@@ -27,7 +27,8 @@
    (setVar (setVarPrev State) (setVarName String) (setVarValue Val))
    (toEnv (toEnvPrev State))
    (setPstate (setPstatePrev State) (setPstateProcess String) (setPstateState String))
-   (reset (resetPrev State) (resetProcess String)))))
+   (reset (resetPrev State) (resetProcess String))
+   (toLoop (toLoopPrev State) (toLoopName String)))))
 
 ; ------------------------------------------------------------------ aggregates
 
@@ -115,6 +116,8 @@
   (! (= (getVarVal (setPstate s q r) x p) (getVarVal s x p)) :pattern ((getVarVal (setPstate s q r) x p)))))
 (assert (forall ((s State) (q String) (x String) (p Path))
   (! (= (getVarVal (reset s q) x p) (getVarVal s x p)) :pattern ((getVarVal (reset s q) x p)))))
+(assert (forall ((s State) (q String) (x String) (p Path))
+  (! (= (getVarVal (toLoop s q) x p) (getVarVal s x p)) :pattern ((getVarVal (toLoop s q) x p)))))
 
 (define-fun setVarVal ((s State) (v String) (p Path) (w Val)) State
   (setVar s v (updValPath (getVarVal s v pnil) p w)))
@@ -129,6 +132,8 @@
   (! (= (getPstate (setPstate s q r) p) (ite (= p q) r (getPstate s p))) :pattern ((getPstate (setPstate s q r) p)))))
 (assert (forall ((s State) (q String) (p String))
   (! (= (getPstate (reset s q) p) (getPstate s p)) :pattern ((getPstate (reset s q) p)))))
+(assert (forall ((s State) (q String) (p String))
+  (! (= (getPstate (toLoop s q) p) (getPstate s p)) :pattern ((getPstate (toLoop s q) p)))))
 
 (declare-fun substate (State State) Bool)
 (assert (forall ((a State)) (! (= (substate a emptyState) (= a emptyState)) :pattern ((substate a emptyState)))))
@@ -140,6 +145,8 @@
   (! (= (substate a (setPstate s q r)) (or (= a (setPstate s q r)) (substate a s))) :pattern ((substate a (setPstate s q r))))))
 (assert (forall ((a State) (s State) (q String))
   (! (= (substate a (reset s q)) (or (= a (reset s q)) (substate a s))) :pattern ((substate a (reset s q))))))
+(assert (forall ((a State) (s State) (q String))
+  (! (= (substate a (toLoop s q)) (or (= a (toLoop s q)) (substate a s))) :pattern ((substate a (toLoop s q))))))
 
 (declare-fun toEnvNum (State State) Int)
 (assert (forall ((a State)) (! (= (toEnvNum a emptyState) 0) :pattern ((toEnvNum a emptyState)))))
@@ -151,6 +158,8 @@
   (! (= (toEnvNum a (setPstate s q r)) (ite (= a (setPstate s q r)) 0 (toEnvNum a s))) :pattern ((toEnvNum a (setPstate s q r))))))
 (assert (forall ((a State) (s State) (q String))
   (! (= (toEnvNum a (reset s q)) (ite (= a (reset s q)) 0 (toEnvNum a s))) :pattern ((toEnvNum a (reset s q))))))
+(assert (forall ((a State) (s State) (q String))
+  (! (= (toEnvNum a (toLoop s q)) (ite (= a (toLoop s q)) 0 (toEnvNum a s))) :pattern ((toEnvNum a (toLoop s q))))))
 
 (define-fun toEnvP ((s State)) Bool ((_ is toEnv) s))
 
@@ -164,6 +173,8 @@
   (! (= (predEnv (setPstate s q r)) (ite (toEnvP s) s (predEnv s))) :pattern ((predEnv (setPstate s q r))))))
 (assert (forall ((s State) (q String))
   (! (= (predEnv (reset s q)) (ite (toEnvP s) s (predEnv s))) :pattern ((predEnv (reset s q))))))
+(assert (forall ((s State) (q String))
+  (! (= (predEnv (toLoop s q)) (ite (toEnvP s) s (predEnv s))) :pattern ((predEnv (toLoop s q))))))
 
 (declare-fun prevProcState (State String) State)
 (assert (forall ((p String)) (! (= (prevProcState emptyState p) emptyState) :pattern ((prevProcState emptyState p)))))
@@ -177,3 +188,14 @@
      :pattern ((prevProcState (setPstate s q r) p)))))
 (assert (forall ((s State) (q String) (p String))
   (! (= (prevProcState (reset s q) p) (prevProcState s p)) :pattern ((prevProcState (reset s q) p)))))
+(assert (forall ((s State) (q String) (p String))
+  (! (= (prevProcState (toLoop s q) p) (prevProcState s p)) :pattern ((prevProcState (toLoop s q) p)))))
+
+(define-fun toLoopP ((k String) (s State)) Bool (and ((_ is toLoop) s) (= (toLoopName s) k)))
+(declare-fun toLoopNum (String State State) Int)
+(assert (forall ((k String) (a State)) (! (= (toLoopNum k a emptyState) 0) :pattern ((toLoopNum k a emptyState)))))
+(assert (forall ((k String) (a State) (s State) (v String) (w Val)) (! (= (toLoopNum k a (setVar s v w)) (ite (= a (setVar s v w)) 0 (toLoopNum k a s))) :pattern ((toLoopNum k a (setVar s v w))))))
+(assert (forall ((k String) (a State) (s State) (p String) (q String)) (! (= (toLoopNum k a (setPstate s p q)) (ite (= a (setPstate s p q)) 0 (toLoopNum k a s))) :pattern ((toLoopNum k a (setPstate s p q))))))
+(assert (forall ((k String) (a State) (s State) (p String)) (! (= (toLoopNum k a (reset s p)) (ite (= a (reset s p)) 0 (toLoopNum k a s))) :pattern ((toLoopNum k a (reset s p))))))
+(assert (forall ((k String) (a State) (s State) ) (! (= (toLoopNum k a (toEnv s)) (ite (= a (toEnv s)) 0 (toLoopNum k a s))) :pattern ((toLoopNum k a (toEnv s))))))
+(assert (forall ((k String) (a State) (s State) (j String)) (! (= (toLoopNum k a (toLoop s j)) (ite (= a (toLoop s j)) 0 (+ (toLoopNum k a s) (ite (= k j) 1 0)))) :pattern ((toLoopNum k a (toLoop s j))))))

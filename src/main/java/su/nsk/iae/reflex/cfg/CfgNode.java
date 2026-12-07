@@ -315,18 +315,30 @@ public abstract class CfgNode {
         }
     }
 
-    /**
-     * A point where an annotation has to be checked.
-     *
-     * <p>The difference between assume and assert is entirely which state the formula
-     * is read in - before the statement or after it - so the two are placed on either
-     * side of the statement's fragment and the traversal needs no further distinction.
-     */
+    /** Saves a statement's incoming state for its assertions' scope(pre) reads. */
+    public static final class StatementEntry extends CfgNode {
+        @Override
+        public String describe() {
+            return "assertion pre-state";
+        }
+    }
+
+    /** An assume before a statement or an assert after it. */
     public static final class Check extends CfgNode {
         private final Annotation annotation;
+        private final StatementEntry entry;
 
         public Check(Annotation annotation) {
+            this(annotation, null);
+        }
+
+        public Check(Annotation annotation, StatementEntry entry) {
             this.annotation = annotation;
+            this.entry = entry;
+        }
+
+        public StatementEntry getEntry() {
+            return entry;
         }
 
         public Annotation getAnnotation() {

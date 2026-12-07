@@ -288,28 +288,34 @@ public final class CfgBuilder {
         }
     }
 
-    /**
-     * Puts an {@code assume} or an {@code assert} in front of the statement it is written
-     * on. Both are read in the same state - where they are written - and both produce the
-     * obligation proving them; the difference is only that what follows an assume may rely
-     * on it. Written in source order, so the first annotation is met first.
-     */
+    /** Assumes precede the statement; assertions follow it and retain its entry state. */
     private Fragment withChecks(IrStmt statement, Fragment fragment, String id) {
-        Fragment result = fragment;
+        CfgNode.StatementEntry entry = null;
+        CfgNode first = fragment.entry();
+        CfgNode last = fragment.exit();
+        for (Annotation annotation : statement.getAnnotations()) {
+            if (annotation.getKind() != Annotation.Kind.ASSERT) continue;
+            if (entry == null) {
+                entry = new CfgNode.StatementEntry();
+                entry.setOrigin(id + "/@pre", null, annotation.getLine());
+                entry.addSuccessor(first);
+                first = entry;
+            }
+            CfgNode.Check check = new CfgNode.Check(annotation, entry);
+            check.setOrigin(id + "/@assert:" + h6(annotation.getText()), null, annotation.getLine());
+            last.addSuccessor(check);
+            last = check;
+        }
         List<Annotation> annotations = statement.getAnnotations();
         for (int i = annotations.size() - 1; i >= 0; i--) {
             Annotation annotation = annotations.get(i);
-            if (annotation.getKind() != Annotation.Kind.ASSUME
-                    && annotation.getKind() != Annotation.Kind.ASSERT) {
-                continue;
-            }
+            if (annotation.getKind() != Annotation.Kind.ASSUME) continue;
             CfgNode.Check check = new CfgNode.Check(annotation);
-            check.setOrigin(id + "/@" + annotation.getKind().name().toLowerCase() + ":"
-                    + h6(annotation.getText()), null, annotation.getLine());
-            check.addSuccessor(result.entry());
-            result = new Fragment(check, result.exit());
+            check.setOrigin(id + "/@assume:" + h6(annotation.getText()), null, annotation.getLine());
+            check.addSuccessor(first);
+            first = check;
         }
-        return result;
+        return new Fragment(first, last);
     }
 
     private Fragment buildStatementKind(IrProcess process, IrStmt statement, String id,

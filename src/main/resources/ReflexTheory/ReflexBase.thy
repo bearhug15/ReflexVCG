@@ -65,6 +65,7 @@ datatype state =
   | toEnv state 
   | setPstate state process pstate 
   | reset state process
+  | toLoop state string
 
 
 
@@ -93,6 +94,7 @@ primrec getVarVal :: "state \<Rightarrow> variable \<Rightarrow> access list \<R
 | "getVarVal (toEnv s) var accs = getVarVal s var accs"
 | "getVarVal (setPstate s _ _) var accs = getVarVal s var accs"
 | "getVarVal (reset s _) var accs = getVarVal s var accs"
+| "getVarVal (toLoop s _) var accs = getVarVal s var accs"
 
 fun updValPath :: "val \<Rightarrow> access list \<Rightarrow> val \<Rightarrow> val" where
   "updValPath v [] newVal = newVal"  
@@ -163,6 +165,7 @@ primrec getPstate:: "state \<Rightarrow> process \<Rightarrow> pstate" where
 | "getPstate (setPstate s p1 q) p =
   (if p=p1 then q else (getPstate s p))" 
 | "getPstate (reset s _) p = getPstate s p"
+| "getPstate (toLoop s _) p = getPstate s p"
 
 primrec substate:: "state \<Rightarrow> state \<Rightarrow> bool" where
 "substate s emptyState =
@@ -175,6 +178,8 @@ primrec substate:: "state \<Rightarrow> state \<Rightarrow> bool" where
   (if s = setPstate s1 p q then True else substate s s1)" 
 | "substate s (reset s1 p) =
   (if s = reset s1 p then True else substate s s1)"
+| "substate s (toLoop s1 p) =
+  (if s = toLoop s1 p then True else substate s s1)"
 
 primrec toEnvNum:: "state \<Rightarrow>state \<Rightarrow> nat" where 
 "toEnvNum s emptyState = 0" 
@@ -186,6 +191,8 @@ primrec toEnvNum:: "state \<Rightarrow>state \<Rightarrow> nat" where
   (if s = setPstate s1 p q then 0 else toEnvNum s s1)" 
 | "toEnvNum s (reset s1 p) =
   (if s = reset s1 p then 0 else toEnvNum s s1)"
+| "toEnvNum s (toLoop s1 p) =
+  (if s = toLoop s1 p then 0 else toEnvNum s s1)"
 
 primrec toEnvP::"state \<Rightarrow> bool" where
 "toEnvP (toEnv _) = True" 
@@ -193,6 +200,7 @@ primrec toEnvP::"state \<Rightarrow> bool" where
 | "toEnvP (setVar _ _ _) = False"
 | "toEnvP (setPstate _ _ _) = False"
 | "toEnvP (reset _ _ ) = False"
+| "toEnvP (toLoop _ _ ) = False"
 
 (*
 primrec toEnvP::"state \<Rightarrow> bool" where
@@ -210,6 +218,8 @@ primrec predEnv:: "state \<Rightarrow> state" where
   (if (toEnvP s) then s else predEnv s)" 
 | "predEnv (reset s _) = 
   (if (toEnvP s) then s else predEnv s)"
+| "predEnv (toLoop s _) = 
+  (if (toEnvP s) then s else predEnv s)"
 
 primrec shiftEnv:: "state \<Rightarrow> nat \<Rightarrow> state" where
 "shiftEnv s 0 = s" |
@@ -226,6 +236,22 @@ primrec prevProcState:: "state \<Rightarrow> process \<Rightarrow> state" where
 | "prevProcState (setPstate s p1 q) p =
   (if p = p1 \<and> getPstate s p \<noteq> q then s else prevProcState s p)"
 | "prevProcState (reset s _) p = prevProcState s p"
+| "prevProcState (toLoop s _) p = prevProcState s p"
 
+
+fun toLoopP :: "string \<Rightarrow> state \<Rightarrow> bool" where
+  "toLoopP k (toLoop s j) = (k = j)"
+| "toLoopP k _ = False"
+
+primrec toLoopNum :: "string \<Rightarrow> state \<Rightarrow> state \<Rightarrow> nat" where
+  "toLoopNum k a emptyState = 0"
+| "toLoopNum k a (setVar s v w) = (if a = setVar s v w then 0 else toLoopNum k a s)"
+| "toLoopNum k a (setPstate s p q) = (if a = setPstate s p q then 0 else toLoopNum k a s)"
+| "toLoopNum k a (reset s p) = (if a = reset s p then 0 else toLoopNum k a s)"
+| "toLoopNum k a (toEnv s) = (if a = toEnv s then 0 else toLoopNum k a s)"
+| "toLoopNum k a (toLoop s j) = (if a = toLoop s j then 0 else toLoopNum k a s + (if k = j then 1 else 0))"
+
+lemma toLoopNum_id [simp]: "toLoopNum k s s = 0"
+  by (cases s) auto
 
 end

@@ -18,6 +18,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Tries each condition with an SMT solver before it is issued for Isabelle - the proving
@@ -31,6 +32,20 @@ import java.util.concurrent.atomic.AtomicInteger;
  * so it can be run again by hand.
  */
 public final class SmtDischarger {
+
+    private static final String PROVED_NOW = "now";
+    private static final String EXACT_CACHE = "recorded";
+    private static final String GEN_CACHE = "recorded generalized";
+    private static final String CORE_CACHE = "recorded core";
+
+    private enum Role {
+        FULL_SOLVE, GEN_SOLVE, CORE_EXTRACT, CORE_RECHECK
+    }
+
+    private static final class Calls {
+        final LongAdder count = new LongAdder();
+        final LongAdder millis = new LongAdder();
+    }
 
     /** What became of a condition. */
     public enum Status {
@@ -180,7 +195,9 @@ public final class SmtDischarger {
     private final AtomicInteger slicedProofs = new AtomicInteger();
     /** Final answers of this run, so a query two conditions share is asked once. */
     private final Map<String, SmtSolver.Answer> thisRun = new ConcurrentHashMap<>();
-    private final AtomicInteger solverCalls = new AtomicInteger();
+    private final Map<Role, Calls> solverCalls = new java.util.EnumMap<>(Role.class);
+    private final LongAdder unknownReused = new LongAdder();
+    private long runNanos;
     private final List<String> discrepancies = java.util.Collections.synchronizedList(new ArrayList<>());
     /** The checked core of each query proved in this run, so a query two conditions share is cored once. */
     private final Map<String, List<String>> coresThisRun = new ConcurrentHashMap<>();
@@ -196,6 +213,9 @@ public final class SmtDischarger {
         this.timeoutMillis = timeoutMillis;
         this.threads = Math.max(1, threads);
         this.queries = queries;
+        for (Role role : Role.values()) {
+            solverCalls.put(role, new Calls());
+        }
     }
 
     public SmtSolver getSolver() {
@@ -242,7 +262,10 @@ public final class SmtDischarger {
      * not asked again with no more time than it had then, unless {@link #setRetryUnknown}.
      */
     public void setCache(SmtCache cache) {
-        this.cache = cache;
+        this.cache = cache != null && solver.cacheIdentity().isPresent() ? cache : null;
+        if (cache != null && this.cache == null) {
+            System.err.println("SMT persistent cache disabled: solver identity unavailable; using fresh checks.");
+        }
     }
 
     public void setRetryUnknown(boolean retry) {
@@ -289,7 +312,38 @@ public final class SmtDischarger {
 
     /** How many times the solver was actually run. */
     public int getSolverCalls() {
-        return solverCalls.get();
+        return solverCalls.values().stream().mapToInt(c -> c.count.intValue()).sum();
+    }
+
+    /** Stable machine-readable totals. Proof and open counts refer to SMT parts. */
+    public String runMetrics(List<Outcome> outcomes) {
+        long parts = outcomes.stream().mapToLong(Outcome::parts).sum();
+        long errors = outcomes.stream().filter(o -> o.status() == Status.ERROR).count();
+        long untranslated = outcomes.stream().filter(o -> o.status() == Status.UNTRANSLATED).count();
+        long refuted = outcomes.stream().filter(o -> o.status() == Status.FAILS).count();
+        Map<String, Long> closures = new LinkedHashMap<>();
+        for (Outcome outcome : outcomes) {
+            for (PartCore part : outcome.cores()) {
+                if (part.proved()) {
+                    closures.merge(part.how(), 1L, Long::sum);
+                }
+            }
+        }
+        long proved = closures.values().stream().mapToLong(Long::longValue).sum();
+        StringBuilder metrics = new StringBuilder(String.format(java.util.Locale.ROOT,
+                "SMT_METRICS vcs=%d parts=%d proved=%d open=%d errors=%d refuted=%d untranslated=%d"
+                        + " closed_exact_cache=%d closed_gen_cache=%d closed_core_cache=%d closed_proved_this_run=%d"
+                        + " unknown_reused=%d smt_wall_s=%.6f",
+                outcomes.size(), parts, proved, parts - proved - errors - refuted, errors, refuted, untranslated,
+                closures.getOrDefault(EXACT_CACHE, 0L), closures.getOrDefault(GEN_CACHE, 0L),
+                closures.getOrDefault(CORE_CACHE, 0L), closures.getOrDefault(PROVED_NOW, 0L),
+                unknownReused.sum(), runNanos / 1e9));
+        solverCalls.forEach((role, calls) -> {
+            String label = role.name().toLowerCase(java.util.Locale.ROOT);
+            metrics.append(' ').append(label).append("_calls=").append(calls.count.sum());
+            metrics.append(' ').append(label).append("_sum_ms=").append(calls.millis.sum());
+        });
+        return metrics.toString();
     }
 
     /** Where a fresh answer disagreed with a recorded one, when the cache is being verified. */
@@ -310,6 +364,7 @@ public final class SmtDischarger {
 
     /** Tries every condition submitted, several at once, and says what became of each. */
     public List<Outcome> run() {
+        long startedAt = System.nanoTime();
         if (queries != null) {
             try {
                 Files.createDirectories(queries);
@@ -340,6 +395,7 @@ public final class SmtDischarger {
             throw new IllegalStateException("proving failed: " + e.getCause(), e.getCause());
         } finally {
             pool.shutdownNow();
+            runNanos = System.nanoTime() - startedAt;
         }
     }
 
@@ -401,8 +457,8 @@ public final class SmtDischarger {
                         reused[0]++;
                         reused[1]++;
                         proved[goal] = true;
-                        how[goal] = "recorded core";
-                        cores.set(goal, core.names());
+                        how[goal] = core.cached().currentRun() ? PROVED_NOW : CORE_CACHE;
+                        cores.set(goal, core.cached().value().names());
                         hardest = "recorded core: " + core.stage().label();
                         if (verifyCache) {
                             verify(name, prepared, goal, core.stage());
@@ -411,8 +467,11 @@ public final class SmtDischarger {
                 } else if (settled.answer().verdict() == SmtSolver.Verdict.UNSAT) {
                     reused[0]++;
                     proved[goal] = true;
-                    how[goal] = "recorded";
-                    cores.set(goal, recordedCore(prepared, goal, settled.stage()));
+                    how[goal] = settled.how();
+                    if (keepCores) {
+                        var core = fittingCore(settled.query(), settled.stage());
+                        cores.set(goal, core == null ? null : core.value().names());
+                    }
                     hardest = "recorded: " + settled.stage().label();
                     if (verifyCache) {
                         verify(name, prepared, goal, settled.stage());
@@ -447,7 +506,7 @@ public final class SmtDischarger {
                 switch (answer.verdict()) {
                     case UNSAT:
                         proved[goal] = true;
-                        how[goal] = "now";
+                        how[goal] = PROVED_NOW;
                         hardest = stage.label();
                         if (keepProvedQueries) {
                             keep(name + ".part" + goal, query);
@@ -483,32 +542,37 @@ public final class SmtDischarger {
     }
 
     /** A part an earlier run settled: the answer it recorded, and the stage the query was asked at. */
-    private record Settled(SmtSolver.Answer answer, Stage stage) {
+    private record Settled(SmtSolver.Answer answer, Stage stage, SmtProgram.Query query, String how) {
     }
 
     /** The proof or counterexample an earlier run recorded for a part, at any stage. */
     private Settled recorded(SmtProgram.Prepared prepared, int goal) {
         for (Stage stage : STAGES) {
             if (slice) {
-                String sliced = prepared.slicedScript(stage.layer(), goal);
+                SmtProgram.Query sliced = prepared.slicedQuery(stage.layer(), goal);
                 if (sliced != null) {
-                    Optional<SmtCache.Cached> cached = cache.lookup(sliced, solverId(stage));
-                    if (cached.isPresent() && cached.get().verdict() == SmtSolver.Verdict.UNSAT) {
-                        return new Settled(new SmtSolver.Answer(SmtSolver.Verdict.UNSAT, "", 0), stage);
+                    var cached = cache.lookupWithOrigin(sliced.script(), solverId(stage));
+                    if (cached.isPresent() && cached.get().value().verdict() == SmtSolver.Verdict.UNSAT) {
+                        return new Settled(new SmtSolver.Answer(SmtSolver.Verdict.UNSAT, "", 0), stage, sliced,
+                                cached.get().currentRun() ? PROVED_NOW : GEN_CACHE);
                     }
                 }
             }
-            Optional<SmtCache.Cached> cached = cache.lookup(prepared.script(stage.layer(), goal), solverId(stage));
-            if (cached.isPresent() && (cached.get().verdict() == SmtSolver.Verdict.UNSAT
-                    || cached.get().verdict() == SmtSolver.Verdict.SAT)) {
-                return new Settled(new SmtSolver.Answer(cached.get().verdict(), cached.get().detail(), 0), stage);
+            SmtProgram.Query full = prepared.fullQuery(stage.layer(), goal);
+            var cached = cache.lookupWithOrigin(full.script(), solverId(stage));
+            if (cached.isPresent()) {
+                SmtCache.Cached answer = cached.get().value();
+                if (answer.verdict() == SmtSolver.Verdict.UNSAT || answer.verdict() == SmtSolver.Verdict.SAT) {
+                    return new Settled(new SmtSolver.Answer(answer.verdict(), answer.detail(), 0), stage, full,
+                            cached.get().currentRun() ? PROVED_NOW : EXACT_CACHE);
+                }
             }
         }
         return null;
     }
 
     /** A recorded core that fits a part: the stage it was proved at, and the hypotheses it lists. */
-    private record CoreHit(Stage stage, List<String> names) {
+    private record CoreHit(Stage stage, SmtCache.Stored<SmtCache.Core> cached) {
     }
 
     /**
@@ -519,32 +583,34 @@ public final class SmtDischarger {
      */
     private CoreHit byCore(SmtProgram.Prepared prepared, int goal) {
         for (Stage stage : STAGES) {
-            List<String> names = fittingCore(prepared, goal, stage);
-            if (names != null) {
-                return new CoreHit(stage, names);
+            if (slice && keepCores) {
+                SmtProgram.Query sliced = prepared.slicedQuery(stage.layer(), goal);
+                if (sliced != null) {
+                    // A proof of the generalized query also proves the full query.
+                    var core = fittingCore(sliced, stage);
+                    if (core != null) {
+                        return new CoreHit(stage, core);
+                    }
+                }
+            }
+            var core = fittingCore(prepared.fullQuery(stage.layer(), goal), stage);
+            if (core != null) {
+                return new CoreHit(stage, core);
             }
         }
         return null;
     }
 
     /** The hypotheses of a recorded core whose script is, byte for byte, this part's at a stage; or null. */
-    private List<String> fittingCore(SmtProgram.Prepared prepared, int goal, Stage stage) {
-        String index = su.nsk.iae.reflex.incremental.Hashing.sha256(prepared.coreIndex(stage.layer(), goal));
-        for (SmtCache.Core core : cache.cores(index, solverId(stage))) {
-            String script = prepared.coreScript(stage.layer(), goal, core.names());
-            if (script != null && su.nsk.iae.reflex.incremental.Hashing.sha256(script).equals(core.scriptHash())) {
-                return core.names();
+    private SmtCache.Stored<SmtCache.Core> fittingCore(SmtProgram.Query query, Stage stage) {
+        String index = su.nsk.iae.reflex.incremental.Hashing.sha256(query.coreIndex());
+        for (var core : cache.coresWithOrigin(index, solverId(stage))) {
+            String script = query.coreScript(core.value().names());
+            if (script != null && su.nsk.iae.reflex.incremental.Hashing.sha256(script).equals(core.value().scriptHash())) {
+                return core;
             }
         }
         return null;
-    }
-
-    /**
-     * The core of a part an earlier run proved and recorded: the one kept for it, if any. The
-     * proof stands without it; this only says what it rested on.
-     */
-    private List<String> recordedCore(SmtProgram.Prepared prepared, int goal, Stage stage) {
-        return keepCores ? fittingCore(prepared, goal, stage) : null;
     }
 
     /**
@@ -556,31 +622,36 @@ public final class SmtDischarger {
     private SmtSolver.Answer ask(SmtProgram.Prepared prepared, int goal, Stage stage, long timeout,
                                  List<List<String>> cores) {
         if (slice) {
-            String sliced = prepared.slicedScript(stage.layer(), goal);
+            SmtProgram.Query sliced = prepared.slicedQuery(stage.layer(), goal);
             if (sliced != null) {
-                SmtSolver.Answer answer = ask(sliced, sliced, stage, timeout);
+                SmtSolver.Answer answer = ask(sliced, stage, timeout, Role.GEN_SOLVE);
                 if (answer.verdict() == SmtSolver.Verdict.UNSAT) {
                     slicedProofs.incrementAndGet();
+                    cores.set(goal, coreOfProof(sliced, stage, timeout));
                     return answer;
                 }
                 // A counterexample to the sliced form may rest on a value it generalised: it
                 // says nothing of the part, which is asked as it is.
             }
         }
-        String query = prepared.script(stage.layer(), goal);
-        SmtSolver.Answer answer = ask(query, query, stage, timeout);
-        if (keepCores && answer.verdict() == SmtSolver.Verdict.UNSAT) {
-            String memo = solverId(stage) + "\n" + su.nsk.iae.reflex.incremental.Hashing.sha256(query);
-            List<String> core = coresThisRun.get(memo);
-            if (core == null) {
-                core = keepCore(prepared, goal, stage, timeout);
-                if (core != null) {
-                    coresThisRun.put(memo, core);
-                }
-            }
-            cores.set(goal, core);
+        SmtProgram.Query query = prepared.fullQuery(stage.layer(), goal);
+        SmtSolver.Answer answer = ask(query, stage, timeout, Role.FULL_SOLVE);
+        if (answer.verdict() == SmtSolver.Verdict.UNSAT) {
+            cores.set(goal, coreOfProof(query, stage, timeout));
         }
         return answer;
+    }
+
+    private SmtSolver.Answer ask(SmtProgram.Query query, Stage stage, long timeout, Role role) {
+        return ask(query.script(), stage, timeout, role);
+    }
+
+    private List<String> coreOfProof(SmtProgram.Query query, Stage stage, long timeout) {
+        if (!keepCores) {
+            return null;
+        }
+        String memo = solverId(stage) + "\n" + su.nsk.iae.reflex.incremental.Hashing.sha256(query.script());
+        return coresThisRun.computeIfAbsent(memo, key -> keepCore(query, stage, timeout));
     }
 
     /**
@@ -588,11 +659,11 @@ public final class SmtDischarger {
      * proved that script unsat too. The core cvc5 gives is relative to every unnamed
      * assertion of the query, some of which the smaller script leaves out, so it is not
      * taken on trust.
+     *
+     * @return the hypotheses of the core once checked, or null where none could be had
      */
-    /** @return the hypotheses of the core once checked, or null where none could be had */
-    private List<String> keepCore(SmtProgram.Prepared prepared, int goal, Stage stage, long timeout) {
-        solverCalls.incrementAndGet();
-        SmtSolver.Answer answer = solver.solve(prepared.scriptWithCore(stage.layer(), goal), timeout, stage.options());
+    private List<String> keepCore(SmtProgram.Query query, Stage stage, long timeout) {
+        SmtSolver.Answer answer = solve(query.scriptWithCore(), stage, timeout, Role.CORE_EXTRACT);
         if (answer.verdict() != SmtSolver.Verdict.UNSAT) {
             return null;
         }
@@ -600,26 +671,25 @@ public final class SmtDischarger {
         if (names == null) {
             return null;
         }
-        String script = prepared.coreScript(stage.layer(), goal, names);
+        String script = query.coreScript(names);
         if (script == null) {
             return null;
         }
-        SmtSolver.Answer checked = ask(script, script, stage, timeout);
+        SmtSolver.Answer checked = ask(script, stage, timeout, Role.CORE_RECHECK);
         if (checked.verdict() != SmtSolver.Verdict.UNSAT) {
             return null;
         }
         if (cache != null) {
-            cache.recordCore(su.nsk.iae.reflex.incremental.Hashing.sha256(prepared.coreIndex(stage.layer(), goal)),
+            cache.recordCore(su.nsk.iae.reflex.incremental.Hashing.sha256(query.coreIndex()),
                     solverId(stage), new SmtCache.Core(names, su.nsk.iae.reflex.incremental.Hashing.sha256(script)));
         }
         return names;
     }
 
     /**
-     * Asks one query - recorded under {@code query}, sent as {@code sent}, which may also
-     * ask for a core - unless its answer is already known.
+     * Asks one query unless its answer is already known.
      */
-    private SmtSolver.Answer ask(String query, String sent, Stage stage, long timeout) {
+    private SmtSolver.Answer ask(String query, Stage stage, long timeout, Role role) {
         String id = solverId(stage);
         String memo = id + "\n" + su.nsk.iae.reflex.incremental.Hashing.sha256(query);
         SmtSolver.Answer known = thisRun.get(memo);
@@ -630,12 +700,12 @@ public final class SmtDischarger {
             Optional<SmtCache.Cached> cached = cache.lookup(query, id);
             if (cached.isPresent() && cached.get().verdict() == SmtSolver.Verdict.UNKNOWN
                     && cached.get().timeoutMillis() >= timeout) {
+                unknownReused.increment();
                 return new SmtSolver.Answer(SmtSolver.Verdict.UNKNOWN,
                         "not settled before in " + cached.get().timeoutMillis() + " ms", 0);
             }
         }
-        solverCalls.incrementAndGet();
-        SmtSolver.Answer answer = solver.solve(sent, timeout, stage.options());
+        SmtSolver.Answer answer = solve(query, stage, timeout, role);
         if (answer.verdict() == SmtSolver.Verdict.UNSAT || answer.verdict() == SmtSolver.Verdict.SAT) {
             thisRun.put(memo, answer);
         }
@@ -645,10 +715,17 @@ public final class SmtDischarger {
         return answer;
     }
 
+    private SmtSolver.Answer solve(String query, Stage stage, long timeout, Role role) {
+        Calls calls = solverCalls.get(role);
+        calls.count.increment();
+        SmtSolver.Answer answer = solver.solve(query, timeout, stage.options());
+        calls.millis.add(answer.millis());
+        return answer;
+    }
+
     /** The cache's proof of a part, checked by asking the solver again. */
     private void verify(String name, SmtProgram.Prepared prepared, int goal, Stage stage) {
-        solverCalls.incrementAndGet();
-        SmtSolver.Answer fresh = solver.solve(prepared.script(stage.layer(), goal), timeoutMillis, stage.options());
+        SmtSolver.Answer fresh = solve(prepared.script(stage.layer(), goal), stage, timeoutMillis, Role.FULL_SOLVE);
         if (fresh.verdict() == SmtSolver.Verdict.SAT) {
             discrepancies.add(name + " " + prepared.label(goal) + ": recorded as proved, now refuted - the cache is wrong");
         } else if (fresh.verdict() != SmtSolver.Verdict.UNSAT) {
@@ -659,7 +736,7 @@ public final class SmtDischarger {
 
     /** The solver and the options a stage gives it: what an answer is an answer of. */
     private String solverId(Stage stage) {
-        return solver.describe() + (stage.options().isEmpty() ? "" : " " + String.join(" ", stage.options()));
+        return solver.configuration(stage.options());
     }
 
     /**

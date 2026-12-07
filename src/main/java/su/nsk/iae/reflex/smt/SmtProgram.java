@@ -348,10 +348,11 @@ public final class SmtProgram {
 
         /** The script asking whether a part can fail. Unsat means it holds. */
         public String script(Layer layer, int goal) {
-            return prelude(layer, context) + body + "(assert (! (not " + goals.get(goal) + ") :named goal))\n"
-                    + "(check-sat)\n"
-                    // Answered only when the check is sat: the counterexample.
-                    + "(get-model)\n";
+            return fullQuery(layer, goal).script();
+        }
+
+        Query fullQuery(Layer layer, int goal) {
+            return new Query(layer, goals.get(goal), preamble, commands, context);
         }
 
         /**
@@ -373,6 +374,25 @@ public final class SmtProgram {
          * assignment writes then leaves the part's query as it was.
          */
         public String slicedScript(Layer layer, int goal) {
+            Query query = slicedQuery(layer, goal);
+            return query == null ? null : query.script();
+        }
+
+        Query slicedQuery(Layer layer, int goal) {
+            return slices.computeIfAbsent(new SliceKey(layer, goal), key -> buildSlice(key.layer(), key.goal())).query();
+        }
+
+        private record SliceKey(Layer layer, int goal) { }
+        private record Slice(Query query, String refusal) { }
+        private final java.util.concurrent.ConcurrentMap<SliceKey, Slice> slices = new java.util.concurrent.ConcurrentHashMap<>();
+
+        /** Null means no refusal (including the ordinary case with no writes to generalise). */
+        public String slicingRefusal(Layer layer, int goal) {
+            slicedQuery(layer, goal);
+            return slices.get(new SliceKey(layer, goal)).refusal();
+        }
+
+        private Slice buildSlice(Layer layer, int goal) {
             java.util.Set<Integer> writeIndices = new java.util.HashSet<>();
             writes.forEach(w -> writeIndices.add(w.index()));
             StringBuilder seed = new StringBuilder(goals.get(goal)).append('\n');
@@ -393,21 +413,35 @@ public final class SmtProgram {
                 }
             }
             List<String> sliced = new ArrayList<>(commands);
-            StringBuilder fresh = new StringBuilder();
+            List<Write> selected = new ArrayList<>();
             for (Write write : writes) {
-                if (!cone.contains(write.variable())) {
-                    sliced.set(write.index(), write.generalized());
-                    fresh.append("(declare-const ").append(write.fresh()).append(" Val)\n");
+                if (!cone.contains(write.variable())) selected.add(write);
+            }
+            if (selected.isEmpty()) return new Slice(null, null);
+            try {
+                // Remove the RHS before selecting reachable definitions. Nil is an existing Val
+                // constructor, not a new symbol that could pull an unrelated definition back in.
+                for (Write write : selected)
+                    sliced.set(write.index(), SmtFreshNames.replaceValue(commands.get(write.index()), "Nil"));
+                String formula = goals.get(goal);
+                String erased = preamble + String.join("\n", sliced) + "\n" + goalAssertion(formula);
+                Context available = context(erased);
+                String skeleton = prelude(layer, available) + erased + CHECK_WITH_MODEL;
+                List<String> names = SmtFreshNames.allocate(skeleton, selected.stream().map(Write::fresh).toList());
+                StringBuilder fresh = new StringBuilder();
+                for (int i = 0; i < selected.size(); i++) {
+                    Write write = selected.get(i);
+                    sliced.set(write.index(), SmtFreshNames.replaceValue(commands.get(write.index()), names.get(i)));
+                    fresh.append("(declare-const ").append(names.get(i)).append(" Val)\n");
                 }
+                Query query = new Query(layer, formula, preamble + fresh, List.copyOf(sliced), available);
+                SmtFreshNames.validate(skeleton, query.script(), names);
+                return new Slice(query, null);
+            } catch (IllegalArgumentException failure) {
+                String reason = "SMT generalisation refused: " + failure.getMessage() + "; using full query.";
+                System.err.println(reason);
+                return new Slice(null, reason);
             }
-            if (fresh.length() == 0) {
-                return null;
-            }
-            StringBuilder body = new StringBuilder(preamble).append(fresh);
-            sliced.forEach(command -> body.append(command).append('\n'));
-            String goalAssertion = "(assert (! (not " + goals.get(goal) + ") :named goal))\n";
-            return prelude(layer, context(body + goalAssertion)) + body + goalAssertion
-                    + "(check-sat)\n(get-model)\n";
         }
 
         /**
@@ -415,7 +449,7 @@ public final class SmtProgram {
          * assertions, the solver asked to track them, and asked for them once unsat.
          */
         public String scriptWithCore(Layer layer, int goal) {
-            return withCore(script(layer, goal));
+            return fullQuery(layer, goal).scriptWithCore();
         }
 
         /**
@@ -428,14 +462,7 @@ public final class SmtProgram {
          * where its script is the kept one, byte for byte.
          */
         public String coreIndex(Layer layer, int goal) {
-            StringBuilder index = new StringBuilder(layer.name()).append('\n').append(goals.get(goal)).append('\n')
-                    .append(preamble);
-            for (String command : commands) {
-                if (!command.contains(":named h_base_inv_") && !invariantHypothesis.matcher(command).matches()) {
-                    index.append(command).append('\n');
-                }
-            }
-            return index.toString();
+            return fullQuery(layer, goal).coreIndex();
         }
 
         /**
@@ -445,31 +472,86 @@ public final class SmtProgram {
          * is unsat, so is the whole.
          */
         public String coreScript(Layer layer, int goal, List<String> names) {
+            return fullQuery(layer, goal).coreScript(names);
+        }
+    }
+
+    private static final String CHECK_WITH_MODEL = "(check-sat)\n(get-model)\n";
+
+    private static String goalAssertion(String goal) {
+        return "(assert (! (not " + goal + ") :named goal))\n";
+    }
+
+    /** One part's full or generalized query at a particular layer. */
+    final class Query {
+        private final Layer layer;
+        private final String goal;
+        private final String preamble;
+        private final List<String> hypotheses;
+        private final Context available;
+        private volatile String script;
+
+        private Query(Layer layer, String goal, String preamble, List<String> hypotheses, Context available) {
+            this.layer = layer;
+            this.goal = goal;
+            this.preamble = preamble;
+            this.hypotheses = hypotheses;
+            this.available = available;
+        }
+
+        String script() {
+            String rendered = script;
+            if (rendered == null) {
+                rendered = prelude(layer, available) + preamble + String.join("\n", hypotheses)
+                        + (hypotheses.isEmpty() ? "" : "\n") + goalAssertion(goal) + CHECK_WITH_MODEL;
+                script = rendered;
+            }
+            return rendered;
+        }
+
+        String scriptWithCore() {
+            return withCore(script());
+        }
+
+        String coreIndex() {
+            StringBuilder index = new StringBuilder(layer.name()).append('\n').append(goal).append('\n')
+                    .append(preamble);
+            for (String hypothesis : hypotheses) {
+                if (!hypothesis.contains(":named h_base_inv_") && !invariantHypothesis.matcher(hypothesis).matches()) {
+                    index.append(hypothesis).append('\n');
+                }
+            }
+            return index.toString();
+        }
+
+        String coreScript(List<String> names) {
             List<String> kept = new ArrayList<>();
             java.util.Set<String> wanted = new java.util.HashSet<>(names);
-            for (String command : commands) {
-                java.util.regex.Matcher name = NAMED.matcher(command);
+            for (String hypothesis : hypotheses) {
+                java.util.regex.Matcher name = NAMED.matcher(hypothesis);
                 if (name.find() && wanted.remove(name.group(1))) {
-                    kept.add(command);
+                    kept.add(hypothesis);
                 }
             }
             if (!wanted.isEmpty()) {
                 return null;
             }
-            String goalAssertion = "(assert (! (not " + goals.get(goal) + ") :named goal))\n";
-            Context reached = context(preamble + String.join("\n", kept) + goalAssertion);
+            String assertion = goalAssertion(goal);
+            // Fresh names were allocated against the original prelude. Restricting reachability to
+            // its definitions prevents a fresh name from bringing an erased definition back in.
+            Context reached = context(preamble + String.join("\n", kept) + "\n" + assertion,
+                    available.declarations(), available.definitions(), available.axioms());
             StringBuilder script = new StringBuilder(prelude(layer, reached)).append(preamble);
-            kept.forEach(command -> script.append(command).append('\n'));
-            return script.append(goalAssertion).append("(check-sat)\n").toString();
+            kept.forEach(hypothesis -> script.append(hypothesis).append('\n'));
+            return script.append(assertion).append("(check-sat)\n").toString();
         }
     }
 
     /**
      * An assignment of a condition: where it is among the commands, the variable it writes
-     * as SMT-LIB writes the name, the value it writes, and the command with that value
-     * replaced by a fresh constant.
+     * as SMT-LIB writes the name, the value it writes, and the preferred fresh name.
      */
-    private record Write(int index, String variable, String value, String generalized, String fresh) {
+    private record Write(int index, String variable, String value, String fresh) {
     }
 
     private static final java.util.regex.Pattern LITERAL = java.util.regex.Pattern.compile("\"(?:[^\"]|\"\")*\"");
@@ -571,7 +653,8 @@ public final class SmtProgram {
             } else if (statement instanceof VcStatement.Assumption s) {
                 commands.add(assertion(s.label(), renderer.formula(s.formula())));
             } else if (statement instanceof VcStatement.OpaqueState s) {
-                commands.add(assertion(s.target(), "(and (toEnvP " + s.target() + ") (substate "
+                commands.add(assertion(s.target(), "(and (or (= " + s.target() + " " + s.source()
+                        + ") (toLoopP " + SmtRenderer.string(s.loop()) + " " + s.target() + ")) (substate "
                         + s.source() + " " + s.target() + "))"));
             } else if (statement instanceof VcStatement.EmptyState s) {
                 commands.add(assertion(s.target(), "(= " + s.target() + " emptyState)"));
@@ -587,7 +670,7 @@ public final class SmtProgram {
                         + renderer.accessPathOf(s.variable(), s.source()) + " ";
                 String fresh = "gen_" + s.target();
                 writes.add(new Write(commands.size(), SmtRenderer.string(s.variable().getName()),
-                        value, assertion(s.target(), "(= " + s.target() + " " + write + fresh + "))"), fresh));
+                        value, fresh));
                 commands.add(assertion(s.target(), "(= " + s.target() + " " + write + value + "))"));
             } else if (statement instanceof VcStatement.InputChoice s) {
                 if (SmtRenderer.sortOf(s.type()) == SmtRenderer.Sort.NAT) {
@@ -660,8 +743,7 @@ public final class SmtProgram {
         goals.forEach(goal -> parts.add(canonicalLine(goal)));
         Prepared prepared = new Prepared(canonicalLines(script.toString()), named, parts, labels);
         List<Write> canonical = new ArrayList<>();
-        writes.forEach(w -> canonical.add(new Write(w.index(), w.variable(), canonicalLine(w.value()),
-                canonicalLine(w.generalized()), w.fresh())));
+        writes.forEach(w -> canonical.add(new Write(w.index(), w.variable(), canonicalLine(w.value()), w.fresh())));
         prepared.writes = List.copyOf(canonical);
         return prepared;
     }
@@ -686,9 +768,12 @@ public final class SmtProgram {
     private static final java.util.regex.Pattern DEFINED = java.util.regex.Pattern.compile("^\\((?:define-fun|declare-fun) (\\S+)");
 
     private Context context(String seed) {
+        return context(seed, declarations, definitions.lines().filter(l -> !l.isBlank()).toList(), axioms);
+    }
+
+    private Context context(String seed, List<String> declarations, List<String> definitionLines, List<String> axioms) {
         // What each program-level name stands for: its definition or declaration, and axioms.
         Map<String, List<String>> texts = new LinkedHashMap<>();
-        List<String> definitionLines = definitions.lines().filter(l -> !l.isBlank()).toList();
         for (String line : declarations) {
             texts.computeIfAbsent(definedName(line), k -> new ArrayList<>()).add(line);
         }
@@ -817,6 +902,7 @@ public final class SmtProgram {
     private String ltime() {
         // One equation per constructor, as for the functions of ReflexBase.smt2.
         return "(declare-fun ltime (State String) Int)\n"
+                + "(assert (forall ((s State) (k String) (p String)) (! (= (ltime (toLoop s k) p) (ltime s p)) :pattern ((ltime (toLoop s k) p)))))\n"
                 + "(assert (forall ((p String)) (! (= (ltime emptyState p) 0) :pattern ((ltime emptyState p)))))\n"
                 + "(assert (forall ((s State) (v String) (w Val) (p String))\n"
                 + "  (! (= (ltime (setVar s v w) p) (ltime s p)) :pattern ((ltime (setVar s v w) p)))))\n"

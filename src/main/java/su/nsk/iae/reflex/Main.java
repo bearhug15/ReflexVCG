@@ -52,6 +52,7 @@ public final class Main {
                         + "(default: no limit beyond --smt-timeout per call).");
         options.addOption(null, "smt-threads", true, "How many conditions the solver works on at once.");
         options.addOption(null, "keep-proved", false, "Still write the conditions the solver proved.");
+        options.addOption(null, "no-smt-queries", false, "Do not save SMT query files.");
         options.addOption("t", "temporal", true,
                 "How temporal operators in annotations are written: quantified (the default) - out "
                         + "as quantifiers over states - or explicit, as applications of the operators "
@@ -238,6 +239,7 @@ public final class Main {
                     generator.setSmtThreads(Integer.parseInt(commandLine.getOptionValue("smt-threads")));
                 }
                 generator.setKeepProved(commandLine.hasOption("keep-proved"));
+                generator.setWriteSmtQueries(!commandLine.hasOption("no-smt-queries"));
                 System.out.println("Proving with " + solver.getExecutable());
             }
 

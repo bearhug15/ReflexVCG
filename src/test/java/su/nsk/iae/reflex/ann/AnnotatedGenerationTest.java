@@ -97,14 +97,14 @@ class AnnotatedGenerationTest {
     }
 
     /**
-     * One obligation per annotation, not one per path reaching it. An obligation depends
-     * only on the path up to where it is stated, so the paths that continue past it would
+     * One obligation per distinct prefix reaching the check. An obligation depends
+     * only on the path up to its check point, so the paths that continue past it would
      * otherwise each restate it.
      */
     @Test
-    void eachAnnotationProducesExactlyOneObligation() {
+    void obligationsAreDeduplicatedOnlyWhenTheirPrefixesAgree() {
         assertEquals(2, ofKind("ASSUME").size(), "two assumes are written in the source");
-        assertEquals(2, ofKind("ASSERT").size(), "two asserts are written in the source");
+        assertEquals(3, ofKind("ASSERT").size(), "one straight-line assert and both exits of the annotated if");
         assertEquals(1, ofKind("LOOPENTRY").size(), "one loop, so one entry condition");
         assertEquals(1, ofKind("LOOPSTEP").size(), "one loop, so one preservation condition");
         assertFalse(ofKind("VC").isEmpty(), "the program's own conditions should still be there");
@@ -114,14 +114,14 @@ class AnnotatedGenerationTest {
     @Test
     void anObligationConcludesTheFormulaItWasWrittenFor() {
         String assertion = from("assert at line 51");
-        assertTrue(assertion.contains("lemma condition: \"((theInt (getVarVal st7 ''#total'' [])) \\<ge> 3)\""),
+        assertTrue(assertion.contains("lemma condition: \"((theInt (getVarVal st9 ''#total'' [])) \\<ge> 3)\""),
                 assertion);
         assertFalse(assertion.contains("lemma condition: \"inv("), assertion);
     }
 
     /**
      * The difference between the two kinds: what follows an assume may rely on it, what
-     * follows an assert may not. Both are stated where they are written.
+     * follows an assert may not. Assumes precede their statements and asserts follow them.
      */
     @Test
     void anAssumeIsCarriedIntoTheMainConditionAndAnAssertIsNot() {
@@ -196,7 +196,7 @@ class AnnotatedGenerationTest {
         assertTrue(step.contains("loop_invariant:\"(\\<forall> sa"), step);
         assertTrue(step.contains("(substate t0 sa0) \\<and> (substate sa0 st0))"), step);
         assertTrue(step.contains("lemma condition: \"(\\<forall> sa1. ((((substate t0 sa1) "
-                + "\\<and> (substate sa1 (toEnv st2)))"), step);
+                + "\\<and> (substate sa1 (toLoop st2 ''loopInv_Controller_filling_0'')))"), step);
         // The condition is assumed: an iteration only runs while it holds.
         assertTrue(step.contains("st0_condition_0:\"((theInt (getVarVal st0 ''#i'' [])) < "), step);
         // Both the body and the loop's update belong to the iteration.
@@ -209,7 +209,7 @@ class AnnotatedGenerationTest {
                 .filter(content -> content.contains("st7_invariant:"))
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("no condition passes the loop"));
-        assertTrue(past.contains("st7:\"toEnvP st7 \\<and> substate st6 st7\""), past);
+        assertTrue(past.contains("st7:\"(st7 = st6 \\<or> toLoopP ''loopInv_Controller_filling_0'' st7) \\<and> substate st6 st7\""), past);
         assertTrue(past.contains("st7_condition_0:\"(\\<not> ((theInt (getVarVal st7 ''#i'' []))"),
                 past);
     }
@@ -218,9 +218,15 @@ class AnnotatedGenerationTest {
     @Test
     void aDefinitionIsExpandedAtItsUse() {
         // `draining` is `pumpOut && !pumpIn`, over the addresses those two map to.
-        String assertion = from("assert at line 60");
-        assertTrue(assertion.contains("lemma condition: \"((theBool (getVarVal st4 ''valves_1'' [])) "
-                + "\\<and> (\\<not> (theBool (getVarVal st4 ''valves_0'' []))))\""), assertion);
+        List<String> assertions = ofKind("ASSERT").stream()
+                .filter(s -> s.contains("(* assert at line 60")).toList();
+        assertEquals(2, assertions.size(), "both branches of the annotated if must be checked");
+        for (String assertion : assertions) {
+            // The true branch sets the state and resets its timer; the false branch does neither.
+            String post = assertion.contains("setPstate st4") ? "st6" : "st4";
+            assertTrue(assertion.contains("lemma condition: \"((theBool (getVarVal " + post + " ''valves_1'' [])) "
+                    + "\\<and> (\\<not> (theBool (getVarVal " + post + " ''valves_0'' []))))\""), assertion);
+        }
     }
 
     /**

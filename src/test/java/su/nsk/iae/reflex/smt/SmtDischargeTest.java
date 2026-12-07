@@ -2,6 +2,7 @@ package su.nsk.iae.reflex.smt;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import su.nsk.iae.reflex.ReflexVcg;
 
 import java.io.IOException;
@@ -34,6 +35,45 @@ class SmtDischargeTest {
     @BeforeAll
     static void findSolver() {
         solver = SmtSolver.locate(null);
+    }
+
+    @Test
+    void integerLiteralsInitializeAndWriteRealValues(@TempDir Path dir) throws IOException {
+        assumeTrue(solver.isPresent(), "no cvc5 to run");
+        Path source = dir.resolve("realValues.rcs");
+        Files.writeString(source, """
+                program RealValues {
+                    clock 100;
+                    node Main { clock 100; }
+                    const float limit = 250;
+                    float reading = 1;
+                    process Monitor :: node Main {
+                        state observing {
+                            reading = 0;
+                        }
+                    }
+                }
+                """);
+        var outcomes = discharge(source, dir.resolve("out"), false);
+        assertEquals(SmtDischarger.Status.PROVED, statusOf(outcomes, "_VC0"));
+        assertTrue(outcomes.stream().allMatch(o -> o.status() != SmtDischarger.Status.ERROR), outcomes.toString());
+    }
+
+    @Test
+    void loopMarkersDoNotAdvanceOtherScales() throws IOException {
+        assumeTrue(solver.isPresent(), "no cvc5 to run");
+        String theory;
+        try (var input = getClass().getResourceAsStream("/ReflexTheory/ReflexBase.smt2")) {
+            theory = new String(java.util.Objects.requireNonNull(input).readAllBytes(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+        }
+        String query = "(set-logic ALL)\n" + theory + "\n(define-fun s () State (toLoop (toLoop emptyState \"inner\") \"outer\"))\n"
+                + "(assert (not (and (= (toLoopNum \"outer\" emptyState s) 1)"
+                + " (= (toLoopNum \"inner\" emptyState s) 1) (= (toEnvNum emptyState s) 0)"
+                + " (not (toLoopP \"outer\" (toLoop emptyState \"inner\")))"
+                + " (= (toLoopNum \"outer\" emptyState emptyState) 0))))\n(check-sat)\n";
+        var answer = solver.get().solve(query, 10_000, List.of());
+        assertEquals(SmtSolver.Verdict.UNSAT, answer.verdict(), answer.detail());
     }
 
     private static final Path HAND_DRYER = Path.of("src/test/resources/programs-extra/handDryer.rcs");
@@ -81,7 +121,17 @@ class SmtDischargeTest {
         List<SmtDischarger.Outcome> outcomes = discharge(mutated,
                 Path.of("target/generated-vcs/smt-handDryer-broken/out"), true,
                 su.nsk.iae.reflex.ann.AnnTranslator.TemporalStyle.EXPLICIT);
-        assertNotEquals(SmtDischarger.Status.PROVED, statusOf(outcomes, "_VC1"));
+        SmtDischarger.Outcome brokenRequirement = outcomes.stream()
+                .filter(o -> o.name().endsWith("_VC1")).findFirst().orElseThrow();
+        assertUnprovedWithoutError(brokenRequirement);
+    }
+
+    /** A negative result is evidence only if translation and solver execution did not fail. */
+    private static void assertUnprovedWithoutError(SmtDischarger.Outcome outcome) {
+        assertTrue(outcome.status() == SmtDischarger.Status.OPEN
+                        || outcome.status() == SmtDischarger.Status.FAILS,
+                () -> outcome.name() + ": expected OPEN or FAILS, got " + outcome.status()
+                        + ": " + outcome.detail());
     }
 
     private static List<SmtDischarger.Outcome> discharge(Path source, Path output, boolean keep,
@@ -151,14 +201,16 @@ class SmtDischargeTest {
         // The white light is off until the first cycle has run, so this fails at the start.
         Path mutated = Path.of("target/generated-vcs/smt-trainBarrier-false/trainBarrier.rcs");
         Files.createDirectories(mutated.getParent());
-        Files.writeString(mutated, Files.readString(SOURCE).replace(
-                "//[invariant: !(up && down)]", "//[invariant: LED_WHITE]"));
+        String source = Files.readString(SOURCE);
+        String broken = source.replace("//[invariant: !(up && down)]", "//[invariant: LED_WHITE]");
+        assertNotEquals(source, broken, "the fixture must replace the original requirement");
+        Files.writeString(mutated, broken);
         Path output = Path.of("target/generated-vcs/smt-trainBarrier-false/out");
         List<SmtDischarger.Outcome> outcomes = discharge(mutated, output, true);
 
         SmtDischarger.Outcome base = outcomes.stream()
                 .filter(o -> o.name().endsWith("_VC0")).findFirst().orElseThrow();
-        assertNotEquals(SmtDischarger.Status.PROVED, base.status(), base.detail());
+        assertUnprovedWithoutError(base);
         assertTrue(base.detail().contains("req_0"), "the broken conjunct, the program's first requirement, is the one left open: " + base.detail());
         assertTrue(Files.exists(output.resolve("smt").resolve(base.name() + ".smt2")),
                 "the open query is kept to be run again");

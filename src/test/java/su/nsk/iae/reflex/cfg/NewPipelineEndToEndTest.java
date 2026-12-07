@@ -4,6 +4,7 @@ import org.antlr.v4.runtime.BufferedTokenStream;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import su.nsk.iae.reflex.antlr.NewReflexLexer;
 import su.nsk.iae.reflex.antlr.NewReflexParser;
 import su.nsk.iae.reflex.frontend.AstBuilder;
@@ -11,6 +12,7 @@ import su.nsk.iae.reflex.ir.IrProgram;
 import su.nsk.iae.reflex.preprocess.Preprocessor;
 import su.nsk.iae.reflex.vc.IsabelleRenderer;
 import su.nsk.iae.reflex.vc.VerificationCondition;
+import su.nsk.iae.reflex.vc.VcStatement;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -251,34 +253,92 @@ class NewPipelineEndToEndTest {
                 + "(theInt (getVarVal st1 ''#v'' []))))"), lemma);
     }
 
-    /**
-     * A write in the right operand of a short-circuiting connective happens only on the
-     * paths that actually evaluate it - that is the whole point of short-circuiting, and
-     * the reason such a write has to be modelled rather than lifted out of the condition.
-     */
+    /** Both truth values of the left operand, and both results of the postfix comparison. */
     @Test
-    void aWriteBehindAShortCircuitHappensOnlyWhereItRuns() throws IOException {
-        Path file = Files.createTempFile("shortcircuit", ".rcs");
-        Files.writeString(file, "program P {\n"
-                + "  clock 100;\n"
-                + "  node N { clock 100; }\n"
-                + "  bool a = false;\n"
-                + "  int8 v = 0;\n"
-                + "  int8 seen = 0;\n"
-                + "  process Proc :: node N { state s { if (a && (v++ < 3)) { seen = 1; } } }\n"
-                + "}");
+    void aWriteBehindAShortCircuitHappensOnlyWhereItRuns(@TempDir Path directory) throws IOException {
+        String a = "(theBool (getVarVal st0 ''#a'' []))";
+        String comparison = "((theInt (getVarVal st0 ''#v'' [])) < 3)";
+        for (String operator : List.of("&&", "||")) {
+            boolean and = operator.equals("&&");
+            List<String> skipped = new ArrayList<>(List.of(guard(and ? not(a) : a)));
+            if (!and) skipped.add(seen("st0", "st1"));
+            String enabled = guard(and ? a : not(a));
+            assertTraces(List.of(
+                    skipped,
+                    List.of(enabled, increment(), guard(comparison), seen("st1", "st2")),
+                    List.of(enabled, increment(), guard(not(comparison)))),
+                    shortCircuitTraces(directory, "a " + operator + " (v++ < 3)"));
+        }
+    }
 
+    /** A false outer left or true inner left must each independently suppress the write. */
+    @Test
+    void nestedShortCircuitsKeepEachGuardWithItsEffects(@TempDir Path directory) throws IOException {
+        String a = "(theBool (getVarVal st0 ''#a'' []))";
+        String b = "(theBool (getVarVal st0 ''#b'' []))";
+        String comparison = "((theInt (getVarVal st0 ''#v'' [])) < 3)";
+        assertTraces(List.of(
+                List.of(guard(not(a))),
+                List.of(guard(a), guard(b), seen("st0", "st1")),
+                List.of(guard(a), guard(not(b)), increment(), guard(comparison), seen("st1", "st2")),
+                List.of(guard(a), guard(not(b)), increment(), guard(not(comparison)))),
+                shortCircuitTraces(directory, "a && (b || (v++ < 3))"));
+    }
+
+    private static String guard(String expression) {
+        return "guard " + expression;
+    }
+
+    private static String not(String expression) {
+        return "(\\<not> " + expression + ")";
+    }
+
+    private static String increment() {
+        return "write #v st0 -> st1 = ((theInt (getVarVal st0 ''#v'' [])) + 1)";
+    }
+
+    private static String seen(String before, String after) {
+        return "write #seen " + before + " -> " + after + " = 1";
+    }
+
+    private static void assertTraces(List<List<String>> expected, List<List<String>> actual) {
+        // Compare every path, retaining duplicates, without depending on DFS order.
+        assertEquals(expected.stream().map(Object::toString).sorted().toList(),
+                actual.stream().map(Object::toString).sorted().toList());
+    }
+
+    private static List<List<String>> shortCircuitTraces(Path directory, String expression) throws IOException {
+        Path file = directory.resolve("shortcircuit.rcs");
+        Files.writeString(file, "program P {\n"
+                + "  clock 100; node N { clock 100; }\n"
+                + "  bool a; bool b; int32 v; int32 seen;\n"
+                + "  process Proc :: node N { state s { if (" + expression + ") { seen = 1; } } }\n"
+                + "}");
         Cfg cfg = new CfgBuilder(load(file)).build();
         assertTrue(cfg.unsupportedNodes().isEmpty(), "the write is modelled");
-
         IsabelleRenderer renderer = new IsabelleRenderer();
-        List<String> lemmas = new ArrayList<>();
-        new PathEnumerator(cfg).enumerate().forEach(c -> lemmas.add(renderer.renderLemma(c)));
-
-        long incrementing = lemmas.stream().filter(l -> l.contains("''#v''")).count();
-        assertTrue(incrementing > 0, "some path evaluates the right operand");
-        assertTrue(incrementing < lemmas.size(),
-                "the path where `a` is false must not perform the increment");
+        List<List<String>> traces = new ArrayList<>();
+        for (VerificationCondition vc : new PathEnumerator(cfg).enumerate()) {
+            // Inactive stop/error paths cannot stand in for an active short-circuit path.
+            boolean active = vc.getStatements().stream().anyMatch(s ->
+                    s instanceof VcStatement.ProcessInState state
+                            && state.process().equals("Proc") && state.pstate().equals("s"));
+            if (!active) continue;
+            List<String> trace = new ArrayList<>();
+            for (VcStatement statement : vc.getStatements()) {
+                if (statement instanceof VcStatement.Condition condition) {
+                    String value = renderer.renderExpression(condition.expr(), condition.state());
+                    // Constant outcomes introduce a tautological branch guard, not a decision.
+                    if (!value.equals("True") && !value.equals(not("False"))) trace.add(guard(value));
+                } else if (statement instanceof VcStatement.Assign assign) {
+                    trace.add("write " + assign.variable().getName() + " " + assign.source()
+                            + " -> " + assign.target() + " = "
+                            + renderer.renderExpression(assign.value(), assign.source()));
+                }
+            }
+            traces.add(trace);
+        }
+        return traces;
     }
 
     /** A write at the top of a statement is the ordinary case and stays supported. */

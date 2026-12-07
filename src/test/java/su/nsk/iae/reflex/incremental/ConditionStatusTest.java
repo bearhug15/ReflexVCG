@@ -51,7 +51,7 @@ class ConditionStatusTest {
     void theLineIsWrittenAfterBeginAndReadBack() {
         ConditionStatus status = status(ConditionStatus.Part.SOLVER, ConditionStatus.Part.UNCHECKED);
         String text = ConditionStatus.with(FILE, status);
-        assertTrue(text.contains("begin\n(* STATUS open fp=9f3c000000000000 file=abcdef0123456789 "
+        assertTrue(text.contains("begin\n(* STATUS open fp=9f3c000000000000 file=abcdef0123456789 smt=2 "
                 + "req_0=solver req_1=unchecked *)\n(* GENERATED"), text);
         assertEquals(status, ConditionStatus.read(text).orElseThrow());
         // Written again, it replaces itself.

@@ -66,6 +66,7 @@ public final class ReflexVcg {
     private long smtTimeoutMillis = 10_000;
     private int smtThreads = Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
     private boolean keepProved;
+    private boolean writeSmtQueries = true;
     private long smtConditionBudgetMillis;
     private AnnTranslator.TemporalStyle temporalStyle = AnnTranslator.TemporalStyle.QUANTIFIED;
     private List<SmtDischarger.Outcome> smtOutcomes = List.of();
@@ -198,10 +199,10 @@ public final class ReflexVcg {
         extraInvariantDiagnostics = extras.getDiagnostics();
         SmtDischarger discharger = smtSolver == null ? null
                 : new SmtDischarger(smtProgram(globalTerms, loopTerms, extras), smtSolver,
-                        smtTimeoutMillis, smtThreads, destination.resolve("smt"));
+                        smtTimeoutMillis, smtThreads, writeSmtQueries ? destination.resolve("smt") : null);
         if (discharger != null) {
             discharger.setConditionBudgetMillis(smtConditionBudgetMillis);
-            discharger.setKeepProvedQueries(keepProved);
+            discharger.setKeepProvedQueries(keepProved && writeSmtQueries);
             // Without a store the cores are only reported; with one they are kept for reuse too.
             discharger.setKeepCores(keepCores);
             if (run != null) {
@@ -563,6 +564,7 @@ public final class ReflexVcg {
             Files.writeString(destination.resolve("SmtReport.txt"), SmtDischarger.report(
                     smtOutcomes, discharger.getSolver(), discharger.getTimeoutMillis(),
                     discharger.getConditionBudgetMillis(), discharger.getProgram()), StandardCharsets.UTF_8);
+            System.out.println(discharger.runMetrics(smtOutcomes));
             if (discharger.isKeepingCores()) {
                 Files.writeString(destination.resolve("SmtCores.txt"), SmtDischarger.coreReport(smtOutcomes),
                         StandardCharsets.UTF_8);
@@ -619,6 +621,10 @@ public final class ReflexVcg {
     }
 
     /** Whether a condition the solver proved is still issued for Isabelle. */
+    public void setWriteSmtQueries(boolean write) {
+        this.writeSmtQueries = write;
+    }
+
     public void setKeepProved(boolean keep) {
         this.keepProved = keep;
     }
@@ -744,7 +750,7 @@ public final class ReflexVcg {
             String formula = null;
             Term translated = null;
             if (invariant.isDefined()) {
-                translated = translator.translateLoopInvariant(invariant.annotation(), entry, state);
+                translated = translator.translateLoopInvariant(invariant.annotation(), entry, state, invariant.name());
                 extras.registerLoopInvariant(invariant.name(), invariant.annotation(), translated);
                 formula = renderer.render(translated);
             }

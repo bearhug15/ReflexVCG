@@ -16,7 +16,7 @@ import java.util.regex.Pattern;
  * comment line right after {@code begin}:
  *
  * <pre>
- * (* STATUS open fp=9f3c... file=7ab1... constants=solver req_0=isabelle req_1=unchecked req_2=open *)
+ * (* STATUS open fp=9f3c... file=7ab1... smt=2 constants=solver req_0=isabelle req_1=unchecked req_2=open *)
  * </pre>
  *
  * <ul>
@@ -33,8 +33,19 @@ import java.util.regex.Pattern;
  * {@code file} is a hash of the file and the theories beneath it as Isabelle built them: an
  * {@code isabelle} is believed only while neither changed. {@code --check} believes none of it
  * and builds again; {@code --recheck} keeps what still holds and builds the rest.
+ * Solver statuses additionally require the current SMT safety epoch; legacy Isabelle
+ * statuses retain their original file/environment checks. Carrying a line never upgrades it.
  */
-public record ConditionStatus(String fingerprint, String fileHash, Map<String, Part> parts) {
+public record ConditionStatus(String fingerprint, String fileHash, Map<String, Part> parts, String solverEpoch) {
+
+    /** New decisions use the current safety epoch; reading/carrying legacy lines preserves null. */
+    public ConditionStatus(String fingerprint, String fileHash, Map<String, Part> parts) {
+        this(fingerprint, fileHash, parts, su.nsk.iae.reflex.smt.SmtSolver.CACHE_EPOCH);
+    }
+
+    public boolean currentSolverEpoch() {
+        return su.nsk.iae.reflex.smt.SmtSolver.CACHE_EPOCH.equals(solverEpoch);
+    }
 
     /** A part's standing, as the line spells it. */
     public enum Part {
@@ -54,17 +65,19 @@ public record ConditionStatus(String fingerprint, String fileHash, Map<String, P
     }
 
     private static final Pattern LINE = Pattern.compile(
-            "\\(\\* STATUS (?:proved|open) fp=([0-9a-f]+) file=([0-9a-f]+|-)((?: [^ =*]+=[a-z]+)*) \\*\\)\\n");
+            "\\(\\* STATUS (?:proved|open) fp=([0-9a-f]+) file=([0-9a-f]+|-)(?: smt=([0-9]+))?((?: [^ =*]+=[a-z]+)*) \\*\\)\\n");
     private static final String GENERATED = "(* GENERATED ";
 
     /** Whether every part is proved. */
     public boolean proved() {
-        return !parts.isEmpty() && parts.values().stream().allMatch(Part::proved);
+        return !parts.isEmpty() && parts.values().stream().allMatch(part ->
+                part == Part.ISABELLE || (part == Part.SOLVER && currentSolverEpoch()));
     }
 
     public String line() {
         StringBuilder line = new StringBuilder("(* STATUS ").append(proved() ? "proved" : "open")
                 .append(" fp=").append(fingerprint).append(" file=").append(fileHash == null ? "-" : fileHash);
+        if (solverEpoch != null) line.append(" smt=").append(solverEpoch);
         parts.forEach((part, status) -> line.append(' ').append(part).append('=').append(status.word()));
         return line.append(" *)\n").toString();
     }
@@ -77,7 +90,7 @@ public record ConditionStatus(String fingerprint, String fileHash, Map<String, P
             return Optional.empty();
         }
         Map<String, Part> parts = new LinkedHashMap<>();
-        for (String entry : matcher.group(3).trim().split(" ")) {
+        for (String entry : matcher.group(4).trim().split(" ")) {
             int equals = entry.indexOf('=');
             if (equals > 0) {
                 try {
@@ -88,7 +101,7 @@ public record ConditionStatus(String fingerprint, String fileHash, Map<String, P
             }
         }
         String file = matcher.group(2);
-        return Optional.of(new ConditionStatus(matcher.group(1), file.equals("-") ? null : file, parts));
+        return Optional.of(new ConditionStatus(matcher.group(1), file.equals("-") ? null : file, parts, matcher.group(3)));
     }
 
     /** The text with this status as its line: in place of the one it has, or right after {@code begin}. */
@@ -172,7 +185,7 @@ public record ConditionStatus(String fingerprint, String fileHash, Map<String, P
         }
         boolean same = fileHash(text, environment).equals(status.get().fileHash());
         status.get().parts().forEach((part, standing) -> {
-            if (standing == Part.SOLVER || (standing == Part.ISABELLE && same)) {
+            if ((standing == Part.SOLVER && status.get().currentSolverEpoch()) || (standing == Part.ISABELLE && same)) {
                 kept.put(part, standing);
             }
         });

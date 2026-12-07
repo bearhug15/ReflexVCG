@@ -325,8 +325,8 @@ final class AbstractCycle implements Boundary, CycleStart {
 
     /**
      * A loop has run, some unknown number of times: what its body writes is unknown, the
-     * processes it moves are in unknown states, and every timer has moved on by an unknown
-     * number of iterations, each of which ends in an environment step.
+     * processes it moves are in unknown states. Timer facts are conservatively forgotten:
+     * loop iterations do not advance time, but the body may reset timers.
      */
     void loopRan(Set<String> written, Set<String> moved) {
         written.forEach(variable -> setValue(variable, null));

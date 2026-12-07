@@ -1,6 +1,7 @@
 package su.nsk.iae.reflex.incremental;
 
 import su.nsk.iae.reflex.vc.VcWriter;
+import su.nsk.iae.reflex.smt.SmtSolver;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -20,8 +21,8 @@ import java.util.Optional;
  *
  * <pre>
  * options x=states t=quantified a=true names=numbered
- * HandDryer_VC0 proved fp=c9495286caf548a9 nofile all=solver
- * HandDryer_VC1 open fp=0d2f6a91be33c4e7 constants=solver req_0=isabelle req_1=open
+ * HandDryer_VC0 proved fp=c9495286caf548a9 smt=2 nofile all=solver
+ * HandDryer_VC1 open fp=0d2f6a91be33c4e7 smt=2 constants=solver req_0=isabelle req_1=open
  * </pre>
  */
 public final class Statuses {
@@ -100,14 +101,16 @@ public final class Statuses {
                     ConditionStatus status = new ConditionStatus(fingerprint,
                             ConditionStatus.fileHash(text, environment), byPart);
                     ConditionStatus.write(file, status);
-                    all.append(w.name()).append(status.proved() ? " proved" : " open").append(" fp=").append(fingerprint);
+                    all.append(w.name()).append(status.proved() ? " proved" : " open").append(" fp=").append(fingerprint)
+                            .append(" smt=").append(SmtSolver.CACHE_EPOCH);
                     byPart.forEach((part, s) -> all.append(' ').append(part).append('=').append(s.word()));
                     all.append('\n');
                     continue;
                 }
             }
             boolean proved = parts.stream().allMatch(part -> part.status().proved());
-            all.append(w.name()).append(proved ? " proved" : " open").append(" fp=").append(fingerprint).append(" nofile");
+            all.append(w.name()).append(proved ? " proved" : " open").append(" fp=").append(fingerprint)
+                    .append(" smt=").append(SmtSolver.CACHE_EPOCH).append(" nofile");
             byPart.forEach((part, s) -> all.append(' ').append(part).append('=').append(s.word()));
             all.append('\n');
         }
@@ -123,8 +126,9 @@ public final class Statuses {
         }
         for (String line : read(file).lines().toList()) {
             String[] words = line.split(" ");
-            if (words.length == 5 && words[1].equals("proved") && words[2].startsWith("fp=")
-                    && words[3].equals("nofile") && words[4].equals("all=solver")) {
+            if (words.length == 6 && words[1].equals("proved") && words[2].startsWith("fp=")
+                    && words[3].equals("smt=" + SmtSolver.CACHE_EPOCH)
+                    && words[4].equals("nofile") && words[5].equals("all=solver")) {
                 proved.put(words[0], words[2].substring(3));
             }
         }

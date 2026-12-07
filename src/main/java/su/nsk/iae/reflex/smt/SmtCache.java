@@ -18,11 +18,19 @@ public interface SmtCache {
     record Cached(SmtSolver.Verdict verdict, long timeoutMillis, String detail) {
     }
 
+    /** A stored value with the provenance used by discharge metrics. */
+    record Stored<T>(T value, boolean currentRun) {
+    }
+
     /**
      * @param solver which solver and options the answer must come from: its version, and
      *               the options the stage passes
      */
     Optional<Cached> lookup(String query, String solver);
+
+    default Optional<Stored<Cached>> lookupWithOrigin(String query, String solver) {
+        return lookup(query, solver).map(answer -> new Stored<>(answer, false));
+    }
 
     void record(String query, String solver, SmtSolver.Answer answer, String stage, long timeoutMillis);
 
@@ -35,6 +43,10 @@ public interface SmtCache {
 
     /** The cores recorded under an index - a part's goal and every hypothesis but the global invariant. */
     List<Core> cores(String index, String solver);
+
+    default List<Stored<Core>> coresWithOrigin(String index, String solver) {
+        return cores(index, solver).stream().map(core -> new Stored<>(core, false)).toList();
+    }
 
     /** Records a core whose script the solver proved unsat. */
     void recordCore(String index, String solver, Core core);

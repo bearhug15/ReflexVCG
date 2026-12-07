@@ -26,8 +26,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * how the two rule sets combine, against what the old pipeline emitted with static
  * analysis on.
  *
- * <p>This exists to make the choice between those readings a matter of numbers rather
- * than argument; it prints a table and asserts only what is safe to assert.
+ * <p>The historical counts remain a comparison, while the default analysis is checked
+ * against the independently derived baseline in static-analysis.md, section 3.5.
  */
 class StaticAnalysisMeasurementTest {
 
@@ -98,24 +98,25 @@ class StaticAnalysisMeasurementTest {
     }
 
     /**
-     * Every single-process program reproduces the old pipeline's pruned output exactly,
-     * newEscalator included - 42 paths down to 26. ifTest2 matches once its two division
-     * domain conditions, which the old generator emitted and this one deliberately does
-     * not, are subtracted.
-     *
-     * <p>The programs that still differ are exactly the multi-process ones, where the old
-     * result depended on the process grouping - the part of the old implementation that
-     * was not reproducible in the first place.
+     * The corrected rules' baseline, independently counted from the source programs in
+     * static-analysis.md, section 3.5. Single-process counts also match the old pipeline
+     * after excluding initialization and ifTest2's two division domain conditions.
+     * SmartLighting and Turnstile deliberately differ from the historical counts above.
      */
     @Test
-    void reproducesTheOldPrunedCountsOnSingleProcessPrograms() throws IOException {
+    void reproducesTheDocumentedCorrectedAnalysisCounts() throws IOException {
         Map<String, Integer> expected = new LinkedHashMap<>(Map.of(
                 "ifTest1", 2,
                 "ifTest2", 2,
                 "ifTest3", 3,
                 "switchTest1", 3,
                 "switchTest2", 4,
-                "newEscalator", 26));
+                "newEscalator", 26,
+                // Source-level derivations, not snapshots of the generator's output:
+                "newBarrier", 2 + 3 * 10,
+                "newThermopot", 4 * 2 + 4 * 8,
+                "newSmartLighting", 7 * 1 + 7 * 16,
+                "newTurnstile", 2 * 2 * 3 + 11 * 10));
 
         for (Map.Entry<String, Integer> entry : expected.entrySet()) {
             IrProgram program = load(entry.getKey());

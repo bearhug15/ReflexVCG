@@ -516,6 +516,7 @@ public final class VcWriter {
                 // ReflexBase has a single setVar constructor, where the previous model
                 // had one per scalar type.
                 + "| \"ltime (setVar s _ _) p = ltime s p\"\n"
+                + "| \"ltime (toLoop s _) p = ltime s p\"\n"
                 + "| \"ltime (setPstate s p1 _) p = (if p=p1 then 0 else ltime s p)\"\n"
                 + "| \"ltime (reset s p1) p = (if p=p1 then 0 else ltime s p)\"\n"
                 + "\n"

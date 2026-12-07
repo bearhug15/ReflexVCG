@@ -38,7 +38,7 @@ public sealed interface VcStatement {
      * A state the condition knows nothing about beyond what is assumed of it - the
      * state a loop leaves behind, whose body is proved separately.
      */
-    record OpaqueState(String target, String source) implements VcStatement {
+    record OpaqueState(String target, String source, String loop) implements VcStatement {
     }
 
     /** A path condition: the branch taken required this to hold. */

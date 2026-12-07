@@ -17,6 +17,8 @@ import java.util.stream.Stream;
  * the first line out says sat, unsat or unknown.
  */
 public final class SmtSolver {
+    /** Safety epoch shared with durable solver status lines, not a solver version number. */
+    public static final String CACHE_EPOCH = "2";
 
     /** What the solver said about a condition's negation. */
     public enum Verdict {
@@ -43,28 +45,91 @@ public final class SmtSolver {
         return executable;
     }
 
-    /** The solver and its version, as {@code --version} gives it - for the record of a proof. */
+    /** The solver and its version, for the human-readable record of a proof. */
     public synchronized String describe() {
-        if (description == null) {
-            description = "cvc5";
-            try {
-                Process process = new ProcessBuilder(executable.toString(), "--version").redirectErrorStream(true).start();
-                String out = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-                process.waitFor(10, TimeUnit.SECONDS);
-                java.util.regex.Matcher version = java.util.regex.Pattern.compile("cvc5 version (\\S+)").matcher(out);
-                if (version.find()) {
-                    description = "cvc5 " + version.group(1);
-                }
-            } catch (IOException e) {
-                // The name alone, then.
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        identify();
         return description;
     }
 
     private String description;
+    private Optional<String> identity = Optional.empty();
+    private boolean cvc5Banner;
+
+    /** Pure parser: a successful cvc5 version banner, not an arbitrary number in output. */
+    static Optional<String> parseVersion(String output, int exitCode) {
+        if (exitCode != 0) return Optional.empty();
+        var matcher = java.util.regex.Pattern.compile(
+                "(?m)^[\\t ]*cvc5[\\t ]+(?:version[\\t ]+)?([0-9]+(?:\\.[0-9]+)+(?:[-+][A-Za-z0-9._-]+)?)(?=[\\t \\r\\n]|$)")
+                .matcher(output);
+        String version = null;
+        while (matcher.find()) {
+            if (version != null && !version.equals(matcher.group(1))) return Optional.empty();
+            version = matcher.group(1);
+        }
+        return Optional.ofNullable(version);
+    }
+
+    /**
+     * Snapshot once per instance. Executable, libraries and launcher dependencies must remain
+     * unchanged for its lifetime. The hash distinguishes builds even with identical versions.
+     * A failed probe has no persistent identity; it does not prevent fresh solving.
+     */
+    public synchronized Optional<String> cacheIdentity() {
+        identify();
+        return identity;
+    }
+
+    private void identify() {
+        if (description != null) return;
+        description = "cvc5 (identity unavailable)";
+        Process process = null;
+        try {
+            process = new ProcessBuilder(executable.toString(), "--version").redirectErrorStream(true).start();
+            Process running = process;
+            var output = new java.util.concurrent.FutureTask<byte[]>(() -> running.getInputStream().readNBytes(65537));
+            Thread reader = new Thread(output, "cvc5-version");
+            reader.setDaemon(true);
+            reader.start();
+            if (!process.waitFor(10, TimeUnit.SECONDS)) return;
+            byte[] bytes = output.get(1, TimeUnit.SECONDS);
+            if (bytes.length > 65536) return;
+            String banner = new String(bytes, StandardCharsets.UTF_8);
+            cvc5Banner = banner.contains("cvc5");
+            Optional<String> version = parseVersion(banner, process.exitValue());
+            if (version.isEmpty()) return;
+            description = "cvc5 " + version.get();
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            try (InputStream input = Files.newInputStream(executable)) {
+                byte[] buffer = new byte[65536];
+                for (int n; (n = input.read(buffer)) != -1;) digest.update(buffer, 0, n);
+            }
+            String binaryHash = java.util.HexFormat.of().formatHex(digest.digest());
+            String bannerHash = java.util.HexFormat.of().formatHex(digest.digest(banner.getBytes(StandardCharsets.UTF_8)));
+            identity = Optional.of(description + ":sha256:" + binaryHash + ":banner:" + bannerHash);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException | java.security.NoSuchAlgorithmException
+                 | java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+            // No persistent reads or writes without a verified identity.
+        } finally {
+            if (process != null) {
+                if (process.isAlive()) {
+                    process.descendants().forEach(ProcessHandle::destroyForcibly);
+                    process.destroyForcibly();
+                }
+                try { process.getInputStream().close(); } catch (IOException ignored) { }
+            }
+        }
+    }
+
+    /** Versioned configuration shared by result and checked-core caches; timeout is separate. */
+    String configuration(List<String> options) {
+        StringBuilder key = new StringBuilder("reflex-smt-cache/" + CACHE_EPOCH + "\n")
+                .append(cacheIdentity().orElse("unavailable-in-process-only")).append("\n--lang=smt2\n");
+        // Epoch 2 also isolates pre-freshness-fix sliced UNSAT, even for unchanged query bytes.
+        for (String option : options) key.append(option.length()).append(':').append(option);
+        return key.toString();
+    }
 
     /**
      * Finds cvc5: the path given, then the {@code cvc5} system property, then {@code CVC5} in
@@ -85,6 +150,7 @@ public final class SmtSolver {
         if (fromEnvironment != null && !fromEnvironment.isBlank()) {
             candidates.add(Path.of(fromEnvironment));
         }
+        List<Path> configured = List.copyOf(candidates);
         String pathVariable = System.getenv("PATH");
         if (pathVariable != null) {
             for (String directory : pathVariable.split(java.io.File.pathSeparator)) {
@@ -100,8 +166,11 @@ public final class SmtSolver {
             candidates.addAll(isabelleCopies(Path.of(isabelle)));
         }
         for (Path candidate : candidates) {
-            if (Files.isRegularFile(candidate) && Files.isExecutable(candidate) && runs(candidate)) {
-                return Optional.of(new SmtSolver(candidate));
+            if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
+                SmtSolver solver = new SmtSolver(candidate);
+                solver.describe();
+                // An explicitly configured solver can still solve when --version is broken.
+                if (configured.contains(candidate) || solver.cvc5Banner) return Optional.of(solver);
             }
         }
         return Optional.empty();
@@ -134,20 +203,6 @@ public final class SmtSolver {
             return found;
         }
         return found;
-    }
-
-    private static boolean runs(Path candidate) {
-        try {
-            Process process = new ProcessBuilder(candidate.toString(), "--version")
-                    .redirectErrorStream(true).start();
-            String out = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            return process.waitFor(10, TimeUnit.SECONDS) && out.contains("cvc5");
-        } catch (IOException e) {
-            return false;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
     }
 
     /**

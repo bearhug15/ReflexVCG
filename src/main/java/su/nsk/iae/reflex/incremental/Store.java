@@ -46,7 +46,10 @@ public final class Store implements AutoCloseable {
     private static final String SCHEMA = "1";
 
     /** One answer of the solver to one query. */
-    public record SmtAnswer(String verdict, String stage, long timeoutMillis, long millis, String core) {
+    public record SmtAnswer(String verdict, String stage, long timeoutMillis, long millis, String core, long run) {
+        public SmtAnswer(String verdict, String stage, long timeoutMillis, long millis, String core) {
+            this(verdict, stage, timeoutMillis, millis, core, 0);
+        }
         public boolean proves() {
             return verdict.equals("UNSAT");
         }
@@ -92,8 +95,7 @@ public final class Store implements AutoCloseable {
                     + "verdict VARCHAR(16), stage VARCHAR, timeout_ms BIGINT, elapsed_ms BIGINT, core VARCHAR, "
                     + "run_id BIGINT, PRIMARY KEY (query, prover))");
             statement.execute("CREATE TABLE IF NOT EXISTS smt_core (goal VARCHAR(64), core_query VARCHAR(64), "
-                    + "prover VARCHAR(64), hyps VARCHAR, run_id BIGINT, PRIMARY KEY (core_query, prover))");
-            statement.execute("CREATE INDEX IF NOT EXISTS smt_core_goal ON smt_core (goal, prover)");
+                    + "prover VARCHAR(64), hyps VARCHAR, run_id BIGINT, PRIMARY KEY (goal, prover, core_query))");
             statement.execute("CREATE TABLE IF NOT EXISTS kernel_result (file VARCHAR(64), isabelle VARCHAR(64), "
                     + "proved VARCHAR, run_id BIGINT, PRIMARY KEY (file, isabelle))");
         }
@@ -103,6 +105,27 @@ public final class Store implements AutoCloseable {
         } else if (!schema.equals(SCHEMA)) {
             throw new IllegalStateException("The store was written by another version of the generator "
                     + "(schema " + schema + ", this one reads " + SCHEMA + "); remove it to start afresh");
+        }
+        widenCoreKey();
+    }
+
+    /** Keep a checked script under each search index from which it was obtained. */
+    private void widenCoreKey() throws SQLException {
+        boolean oldKey = false;
+        try (ResultSet columns = connection.getMetaData().getPrimaryKeys(null, "PUBLIC", "SMT_CORE")) {
+            while (columns.next()) {
+                if ("GOAL".equals(columns.getString("COLUMN_NAME"))) {
+                    return;
+                }
+                oldKey = true;
+            }
+        }
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE smt_core ALTER COLUMN goal SET NOT NULL");
+            if (oldKey) {
+                statement.execute("ALTER TABLE smt_core DROP PRIMARY KEY");
+            }
+            statement.execute("ALTER TABLE smt_core ADD PRIMARY KEY (goal, prover, core_query)");
         }
     }
 
@@ -297,13 +320,14 @@ public final class Store implements AutoCloseable {
     /** The answer recorded for a query, if any. */
     public synchronized Optional<SmtAnswer> answer(String query, String prover) {
         try (PreparedStatement select = connection.prepareStatement(
-                "SELECT verdict, stage, timeout_ms, elapsed_ms, core FROM smt_result WHERE query = ? AND prover = ?")) {
+                "SELECT verdict, stage, timeout_ms, elapsed_ms, core, run_id "
+                        + "FROM smt_result WHERE query = ? AND prover = ?")) {
             select.setString(1, query);
             select.setString(2, prover);
             try (ResultSet rows = select.executeQuery()) {
                 return rows.next()
                         ? Optional.of(new SmtAnswer(rows.getString(1), rows.getString(2), rows.getLong(3),
-                        rows.getLong(4), rows.getString(5)))
+                        rows.getLong(4), rows.getString(5), rows.getLong(6)))
                         : Optional.empty();
             }
         } catch (SQLException e) {
@@ -342,18 +366,26 @@ public final class Store implements AutoCloseable {
     }
 
     /** One unsat core: the goal it proves, the query made of it alone, and its hypotheses. */
-    public record Core(String goal, String coreQuery, String hypotheses) {
+    public record Core(String goal, String coreQuery, String hypotheses, long run) {
+        public Core(String goal, String coreQuery, String hypotheses) {
+            this(goal, coreQuery, hypotheses, 0);
+        }
     }
 
     /** Records an unsat core, whose query is proved by the same answer as the one it came from. */
     public synchronized void putCore(Core core, String prover, long run) {
         try (PreparedStatement insert = connection.prepareStatement(
-                "MERGE INTO smt_core KEY (core_query, prover) VALUES (?, ?, ?, ?, ?)")) {
+                "INSERT INTO smt_core (goal, core_query, prover, hyps, run_id) "
+                        + "SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS "
+                        + "(SELECT 1 FROM smt_core WHERE goal = ? AND prover = ? AND core_query = ?)")) {
             insert.setString(1, core.goal());
             insert.setString(2, core.coreQuery());
             insert.setString(3, prover);
             insert.setString(4, core.hypotheses());
             insert.setLong(5, run);
+            insert.setString(6, core.goal());
+            insert.setString(7, prover);
+            insert.setString(8, core.coreQuery());
             insert.executeUpdate();
         } catch (SQLException e) {
             throw failure(e);
@@ -364,12 +396,12 @@ public final class Store implements AutoCloseable {
     public synchronized List<Core> coresFor(String goal, String prover) {
         List<Core> cores = new ArrayList<>();
         try (PreparedStatement select = connection.prepareStatement(
-                "SELECT goal, core_query, hyps FROM smt_core WHERE goal = ? AND prover = ?")) {
+                "SELECT goal, core_query, hyps, run_id FROM smt_core WHERE goal = ? AND prover = ?")) {
             select.setString(1, goal);
             select.setString(2, prover);
             try (ResultSet rows = select.executeQuery()) {
                 while (rows.next()) {
-                    cores.add(new Core(rows.getString(1), rows.getString(2), rows.getString(3)));
+                    cores.add(new Core(rows.getString(1), rows.getString(2), rows.getString(3), rows.getLong(4)));
                 }
             }
         } catch (SQLException e) {
